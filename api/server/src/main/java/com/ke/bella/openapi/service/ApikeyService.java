@@ -50,6 +50,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.Assert;
 
@@ -475,13 +476,15 @@ public class ApikeyService {
         return brief;
     }
 
-    @Transactional
+    /**
+     * Atomically records monthly cost and returns the updated total for cache refresh.
+     * <p>
+     * Relies on {@code READ_COMMITTED} isolation to avoid InnoDB gap-lock deadlocks on concurrent
+     * first writes. Must NOT be nested inside an outer {@code REPEATABLE_READ} transaction.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     @CacheUpdate(name = "apikey:cost:month:", key = "#akCode + ':' + #month", value = "#result")
     public BigDecimal recordCost(String akCode, String month, BigDecimal cost) {
-        BigDecimal amount = apikeyCostRepo.queryCost(akCode, month);
-        if(amount == null) {
-            apikeyCostRepo.insert(akCode, month);
-        }
         apikeyCostRepo.increment(akCode, month, cost);
         return apikeyCostRepo.queryCost(akCode, month);
     }
