@@ -4,12 +4,14 @@
 package com.ke.bella.openapi;
 
 
+import com.ke.bella.openapi.tables.AkChannelRel;
 import com.ke.bella.openapi.tables.Apikey;
 import com.ke.bella.openapi.tables.ApikeyChangeLog;
+import com.ke.bella.openapi.tables.ApikeyCostLedger;
 import com.ke.bella.openapi.tables.ApikeyMonthCost;
 import com.ke.bella.openapi.tables.ApikeyRole;
 import com.ke.bella.openapi.tables.ApikeyTransferLog;
-import com.ke.bella.openapi.tables.AkChannelRel;
+import com.ke.bella.openapi.tables.BillingOutboxEvent;
 import com.ke.bella.openapi.tables.Category;
 import com.ke.bella.openapi.tables.Channel;
 import com.ke.bella.openapi.tables.Endpoint;
@@ -21,16 +23,19 @@ import com.ke.bella.openapi.tables.Instance;
 import com.ke.bella.openapi.tables.Model;
 import com.ke.bella.openapi.tables.ModelAuthorizerRel;
 import com.ke.bella.openapi.tables.ModelEndpointRel;
+import com.ke.bella.openapi.tables.QuotaReconcileDiff;
 import com.ke.bella.openapi.tables.Space;
 import com.ke.bella.openapi.tables.SpaceMember;
 import com.ke.bella.openapi.tables.SpaceRole;
 import com.ke.bella.openapi.tables.User;
+import com.ke.bella.openapi.tables.records.AkChannelRelRecord;
 import com.ke.bella.openapi.tables.records.ApikeyChangeLogRecord;
+import com.ke.bella.openapi.tables.records.ApikeyCostLedgerRecord;
 import com.ke.bella.openapi.tables.records.ApikeyMonthCostRecord;
 import com.ke.bella.openapi.tables.records.ApikeyRecord;
 import com.ke.bella.openapi.tables.records.ApikeyRoleRecord;
 import com.ke.bella.openapi.tables.records.ApikeyTransferLogRecord;
-import com.ke.bella.openapi.tables.records.AkChannelRelRecord;
+import com.ke.bella.openapi.tables.records.BillingOutboxEventRecord;
 import com.ke.bella.openapi.tables.records.CategoryRecord;
 import com.ke.bella.openapi.tables.records.ChannelRecord;
 import com.ke.bella.openapi.tables.records.EndpointCategoryRelRecord;
@@ -42,6 +47,7 @@ import com.ke.bella.openapi.tables.records.InstanceRecord;
 import com.ke.bella.openapi.tables.records.ModelAuthorizerRelRecord;
 import com.ke.bella.openapi.tables.records.ModelEndpointRelRecord;
 import com.ke.bella.openapi.tables.records.ModelRecord;
+import com.ke.bella.openapi.tables.records.QuotaReconcileDiffRecord;
 import com.ke.bella.openapi.tables.records.SpaceMemberRecord;
 import com.ke.bella.openapi.tables.records.SpaceRecord;
 import com.ke.bella.openapi.tables.records.SpaceRoleRecord;
@@ -64,17 +70,21 @@ public class Keys {
     // UNIQUE and PRIMARY KEY definitions
     // -------------------------------------------------------------------------
 
-    public static final UniqueKey<ApikeyRecord> KEY_APIKEY_PRIMARY = Internal.createUniqueKey(Apikey.APIKEY, DSL.name("KEY_apikey_PRIMARY"), new TableField[] { Apikey.APIKEY.ID }, true);
     public static final UniqueKey<AkChannelRelRecord> KEY_AK_CHANNEL_REL_PRIMARY = Internal.createUniqueKey(AkChannelRel.AK_CHANNEL_REL, DSL.name("KEY_ak_channel_rel_PRIMARY"), new TableField[] { AkChannelRel.AK_CHANNEL_REL.ID }, true);
     public static final UniqueKey<AkChannelRelRecord> KEY_AK_CHANNEL_REL_UNIQ_AK_CHANNEL_CODE = Internal.createUniqueKey(AkChannelRel.AK_CHANNEL_REL, DSL.name("KEY_ak_channel_rel_uniq_ak_channel_code"), new TableField[] { AkChannelRel.AK_CHANNEL_REL.AK_CODE, AkChannelRel.AK_CHANNEL_REL.CHANNEL_CODE }, true);
+    public static final UniqueKey<ApikeyRecord> KEY_APIKEY_PRIMARY = Internal.createUniqueKey(Apikey.APIKEY, DSL.name("KEY_apikey_PRIMARY"), new TableField[] { Apikey.APIKEY.ID }, true);
     public static final UniqueKey<ApikeyRecord> KEY_APIKEY_UNIQ_IDX_AK_SHA = Internal.createUniqueKey(Apikey.APIKEY, DSL.name("KEY_apikey_uniq_idx_ak_sha"), new TableField[] { Apikey.APIKEY.AK_SHA }, true);
     public static final UniqueKey<ApikeyRecord> KEY_APIKEY_UNIQ_IDX_CODE = Internal.createUniqueKey(Apikey.APIKEY, DSL.name("KEY_apikey_uniq_idx_code"), new TableField[] { Apikey.APIKEY.CODE }, true);
     public static final UniqueKey<ApikeyChangeLogRecord> KEY_APIKEY_CHANGE_LOG_PRIMARY = Internal.createUniqueKey(ApikeyChangeLog.APIKEY_CHANGE_LOG, DSL.name("KEY_apikey_change_log_PRIMARY"), new TableField[] { ApikeyChangeLog.APIKEY_CHANGE_LOG.ID }, true);
+    public static final UniqueKey<ApikeyCostLedgerRecord> KEY_APIKEY_COST_LEDGER_PRIMARY = Internal.createUniqueKey(ApikeyCostLedger.APIKEY_COST_LEDGER, DSL.name("KEY_apikey_cost_ledger_PRIMARY"), new TableField[] { ApikeyCostLedger.APIKEY_COST_LEDGER.ID }, true);
+    public static final UniqueKey<ApikeyCostLedgerRecord> KEY_APIKEY_COST_LEDGER_UK_REQUEST_ID = Internal.createUniqueKey(ApikeyCostLedger.APIKEY_COST_LEDGER, DSL.name("KEY_apikey_cost_ledger_uk_request_id"), new TableField[] { ApikeyCostLedger.APIKEY_COST_LEDGER.REQUEST_ID }, true);
     public static final UniqueKey<ApikeyMonthCostRecord> KEY_APIKEY_MONTH_COST_PRIMARY = Internal.createUniqueKey(ApikeyMonthCost.APIKEY_MONTH_COST, DSL.name("KEY_apikey_month_cost_PRIMARY"), new TableField[] { ApikeyMonthCost.APIKEY_MONTH_COST.ID }, true);
     public static final UniqueKey<ApikeyMonthCostRecord> KEY_APIKEY_MONTH_COST_UNIQ_IDX_AK_CODE_MONTH = Internal.createUniqueKey(ApikeyMonthCost.APIKEY_MONTH_COST, DSL.name("KEY_apikey_month_cost_uniq_idx_ak_code_month"), new TableField[] { ApikeyMonthCost.APIKEY_MONTH_COST.AK_CODE, ApikeyMonthCost.APIKEY_MONTH_COST.MONTH }, true);
     public static final UniqueKey<ApikeyRoleRecord> KEY_APIKEY_ROLE_PRIMARY = Internal.createUniqueKey(ApikeyRole.APIKEY_ROLE, DSL.name("KEY_apikey_role_PRIMARY"), new TableField[] { ApikeyRole.APIKEY_ROLE.ID }, true);
     public static final UniqueKey<ApikeyRoleRecord> KEY_APIKEY_ROLE_UNIQ_IDX_ROLE_CODE = Internal.createUniqueKey(ApikeyRole.APIKEY_ROLE, DSL.name("KEY_apikey_role_uniq_idx_role_code"), new TableField[] { ApikeyRole.APIKEY_ROLE.ROLE_CODE }, true);
     public static final UniqueKey<ApikeyTransferLogRecord> KEY_APIKEY_TRANSFER_LOG_PRIMARY = Internal.createUniqueKey(ApikeyTransferLog.APIKEY_TRANSFER_LOG, DSL.name("KEY_apikey_transfer_log_PRIMARY"), new TableField[] { ApikeyTransferLog.APIKEY_TRANSFER_LOG.ID }, true);
+    public static final UniqueKey<BillingOutboxEventRecord> KEY_BILLING_OUTBOX_EVENT_PRIMARY = Internal.createUniqueKey(BillingOutboxEvent.BILLING_OUTBOX_EVENT, DSL.name("KEY_billing_outbox_event_PRIMARY"), new TableField[] { BillingOutboxEvent.BILLING_OUTBOX_EVENT.ID }, true);
+    public static final UniqueKey<BillingOutboxEventRecord> KEY_BILLING_OUTBOX_EVENT_UK_EVENT_ID = Internal.createUniqueKey(BillingOutboxEvent.BILLING_OUTBOX_EVENT, DSL.name("KEY_billing_outbox_event_uk_event_id"), new TableField[] { BillingOutboxEvent.BILLING_OUTBOX_EVENT.EVENT_ID }, true);
     public static final UniqueKey<CategoryRecord> KEY_CATEGORY_PRIMARY = Internal.createUniqueKey(Category.CATEGORY, DSL.name("KEY_category_PRIMARY"), new TableField[] { Category.CATEGORY.ID }, true);
     public static final UniqueKey<CategoryRecord> KEY_CATEGORY_UNIQ_IDX_PARENT_CODE_CATEGORY_NAME = Internal.createUniqueKey(Category.CATEGORY, DSL.name("KEY_category_uniq_idx_parent_code_category_name"), new TableField[] { Category.CATEGORY.PARENT_CODE, Category.CATEGORY.CATEGORY_NAME }, true);
     public static final UniqueKey<CategoryRecord> KEY_CATEGORY_UNIQ_IDX_UNI_CATEGORY_CODE = Internal.createUniqueKey(Category.CATEGORY, DSL.name("KEY_category_uniq_idx_uni_category_code"), new TableField[] { Category.CATEGORY.CATEGORY_CODE }, true);
@@ -96,6 +106,8 @@ public class Keys {
     public static final UniqueKey<ModelAuthorizerRelRecord> KEY_MODEL_AUTHORIZER_REL_UNIQ_IDX_UNI_MODEL_NAME_AUTHORIZER_CODE = Internal.createUniqueKey(ModelAuthorizerRel.MODEL_AUTHORIZER_REL, DSL.name("KEY_model_authorizer_rel_uniq_idx_uni_model_name_authorizer_code"), new TableField[] { ModelAuthorizerRel.MODEL_AUTHORIZER_REL.MODEL_NAME, ModelAuthorizerRel.MODEL_AUTHORIZER_REL.AUTHORIZER_CODE }, true);
     public static final UniqueKey<ModelEndpointRelRecord> KEY_MODEL_ENDPOINT_REL_PRIMARY = Internal.createUniqueKey(ModelEndpointRel.MODEL_ENDPOINT_REL, DSL.name("KEY_model_endpoint_rel_PRIMARY"), new TableField[] { ModelEndpointRel.MODEL_ENDPOINT_REL.ID }, true);
     public static final UniqueKey<ModelEndpointRelRecord> KEY_MODEL_ENDPOINT_REL_UNIQ_IDX_UNI_ENDPOINT_MODEL = Internal.createUniqueKey(ModelEndpointRel.MODEL_ENDPOINT_REL, DSL.name("KEY_model_endpoint_rel_uniq_idx_uni_endpoint_model"), new TableField[] { ModelEndpointRel.MODEL_ENDPOINT_REL.ENDPOINT, ModelEndpointRel.MODEL_ENDPOINT_REL.MODEL_NAME }, true);
+    public static final UniqueKey<QuotaReconcileDiffRecord> KEY_QUOTA_RECONCILE_DIFF_PRIMARY = Internal.createUniqueKey(QuotaReconcileDiff.QUOTA_RECONCILE_DIFF, DSL.name("KEY_quota_reconcile_diff_PRIMARY"), new TableField[] { QuotaReconcileDiff.QUOTA_RECONCILE_DIFF.ID }, true);
+    public static final UniqueKey<QuotaReconcileDiffRecord> KEY_QUOTA_RECONCILE_DIFF_UK_DIFF_KEY = Internal.createUniqueKey(QuotaReconcileDiff.QUOTA_RECONCILE_DIFF, DSL.name("KEY_quota_reconcile_diff_uk_diff_key"), new TableField[] { QuotaReconcileDiff.QUOTA_RECONCILE_DIFF.DIFF_KEY }, true);
     public static final UniqueKey<SpaceRecord> KEY_SPACE_PRIMARY = Internal.createUniqueKey(Space.SPACE, DSL.name("KEY_space_PRIMARY"), new TableField[] { Space.SPACE.ID }, true);
     public static final UniqueKey<SpaceRecord> KEY_SPACE_UNIQ_IDX_SPACE_CODE = Internal.createUniqueKey(Space.SPACE, DSL.name("KEY_space_uniq_idx_space_code"), new TableField[] { Space.SPACE.SPACE_CODE }, true);
     public static final UniqueKey<SpaceMemberRecord> KEY_SPACE_MEMBER_PRIMARY = Internal.createUniqueKey(SpaceMember.SPACE_MEMBER, DSL.name("KEY_space_member_PRIMARY"), new TableField[] { SpaceMember.SPACE_MEMBER.ID }, true);
