@@ -383,7 +383,7 @@
                             <inputSchema>${db.schema}</inputSchema>
                             <outputSchemaToDefault>true</outputSchemaToDefault>
                             <includes>.*</includes>
-                            <excludes>video_job.*</excludes>
+                            <excludes>video_job.*|channel_backup</excludes>
                             <unsignedTypes>false</unsignedTypes>
                         </database>
                         <strategy>
@@ -509,6 +509,19 @@
                                     </table>
                                     <table>
                                         <expression>hive2mysql_billing_daily|hive2mysql_billing_month|hive2mysql_billing_per_hour</expression>
+                                        <daoClass>
+                                            <transform>PASCAL</transform>
+                                            <expression>$0_D_B_Dao</expression>
+                                        </daoClass>
+                                        <pojoClass>
+                                            <transform>PASCAL</transform>
+                                            <expression>$0_D_B</expression>
+                                        </pojoClass>
+                                        <pojoImplements>com.ke.bella.openapi.db.repo.Timed</pojoImplements>
+                                        <recordImplements>com.ke.bella.openapi.db.repo.Timed</recordImplements>
+                                    </table>
+                                    <table>
+                                        <expression>apikey_cost_ledger|billing_outbox_event|quota_reconcile_diff</expression>
                                         <daoClass>
                                             <transform>PASCAL</transform>
                                             <expression>$0_D_B_Dao</expression>

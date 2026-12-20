@@ -4,12 +4,14 @@
 package com.ke.bella.openapi;
 
 
+import com.ke.bella.openapi.tables.AkChannelRel;
 import com.ke.bella.openapi.tables.Apikey;
 import com.ke.bella.openapi.tables.ApikeyChangeLog;
+import com.ke.bella.openapi.tables.ApikeyCostLedger;
 import com.ke.bella.openapi.tables.ApikeyMonthCost;
 import com.ke.bella.openapi.tables.ApikeyRole;
 import com.ke.bella.openapi.tables.ApikeyTransferLog;
-import com.ke.bella.openapi.tables.AkChannelRel;
+import com.ke.bella.openapi.tables.BillingOutboxEvent;
 import com.ke.bella.openapi.tables.Category;
 import com.ke.bella.openapi.tables.Channel;
 import com.ke.bella.openapi.tables.Endpoint;
@@ -21,6 +23,7 @@ import com.ke.bella.openapi.tables.Instance;
 import com.ke.bella.openapi.tables.Model;
 import com.ke.bella.openapi.tables.ModelAuthorizerRel;
 import com.ke.bella.openapi.tables.ModelEndpointRel;
+import com.ke.bella.openapi.tables.QuotaReconcileDiff;
 import com.ke.bella.openapi.tables.Space;
 import com.ke.bella.openapi.tables.SpaceMember;
 import com.ke.bella.openapi.tables.SpaceRole;
@@ -34,17 +37,24 @@ import com.ke.bella.openapi.tables.User;
 public class Tables {
 
     /**
+     * AK与专用渠道关联
+     */
+    public static final AkChannelRel AK_CHANNEL_REL = AkChannelRel.AK_CHANNEL_REL;
+
+    /**
      * ak
      */
     public static final Apikey APIKEY = Apikey.APIKEY;
-
-    public static final AkChannelRel AK_CHANNEL_REL = AkChannelRel.AK_CHANNEL_REL;
 
     /**
      * API Key变更历史表
      */
     public static final ApikeyChangeLog APIKEY_CHANGE_LOG = ApikeyChangeLog.APIKEY_CHANGE_LOG;
 
+    /**
+     * AK请求级计费流水明细表
+     */
+    public static final ApikeyCostLedger APIKEY_COST_LEDGER = ApikeyCostLedger.APIKEY_COST_LEDGER;
 
     /**
      * ak月花费
@@ -60,6 +70,11 @@ public class Tables {
      * API Key所有权转移审计日志表
      */
     public static final ApikeyTransferLog APIKEY_TRANSFER_LOG = ApikeyTransferLog.APIKEY_TRANSFER_LOG;
+
+    /**
+     * 计费事务发件箱表
+     */
+    public static final BillingOutboxEvent BILLING_OUTBOX_EVENT = BillingOutboxEvent.BILLING_OUTBOX_EVENT;
 
     /**
      * 类目
@@ -115,6 +130,11 @@ public class Tables {
      * 模型能力点
      */
     public static final ModelEndpointRel MODEL_ENDPOINT_REL = ModelEndpointRel.MODEL_ENDPOINT_REL;
+
+    /**
+     * 配额对账与异常差异工单表
+     */
+    public static final QuotaReconcileDiff QUOTA_RECONCILE_DIFF = QuotaReconcileDiff.QUOTA_RECONCILE_DIFF;
 
     /**
      * 空间表
