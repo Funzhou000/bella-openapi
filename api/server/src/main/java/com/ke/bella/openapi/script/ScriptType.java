@@ -9,6 +9,7 @@ public enum ScriptType {
     metrics("metrics"),
     metricsQuery("metrics/query"),
     limiter("limiter"),
+    quota("quota"),
     ;
 
     final String path;
