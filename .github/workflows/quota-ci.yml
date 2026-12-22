@@ -36,12 +36,55 @@ jobs:
         run: |
           mvn -f api/pom.xml test -pl server -am -B \
             -DfailIfNoTests=false \
-            -Dtest="com/ke/bella/openapi/billing/quota/**/*Test,CostLogHandlerTest,ChatControllerTest,CompletionPriceInfoMatchTest"
+            -Dtest="com/ke/bella/openapi/billing/quota/**/*Test,LuaScriptExecutorTest,CostLogHandlerTest,ChatControllerTest,CompletionPriceInfoMatchTest"
 
       - name: Upload Surefire reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports
+          path: api/server/target/surefire-reports
+          if-no-files-found: ignore
+
+  integration-test:
+    name: Integration Tests (JDK 8 + Redis 6.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:6.2-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '8'
+          cache: 'maven'
+
+      - name: Run quota Redis integration tests
+        env:
+          BELLA_REDIS_HOST: 127.0.0.1
+          BELLA_REDIS_PORT: 6379
+          BELLA_REDIS_PASSWORD: ""
+        run: |
+          mvn -f api/pom.xml test -pl server -am -B \
+            -DfailIfNoTests=false \
+            -Dtest="com/ke/bella/openapi/billing/quota/**/*IT"
+
+      - name: Upload integration Surefire reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-surefire-reports
           path: api/server/target/surefire-reports
           if-no-files-found: ignore
