@@ -122,11 +122,11 @@ int shard = Math.floorMod(rootAkCode.hashCode(), 64); // 本地可配为 1 或 1
 
 | Key 用途         | Key 命名模板（统一 `{q:N}`）                   | 数据结构          | 核心字段 / 内容                                                                                           | TTL 策略                                                 |
 | :------------- | :------------------------------------- | :------------ | :-------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
-| **AK 月账本**     | `quota:{q:N}:{yyyyMM}:bal:{akCode}`    | `Hash`        | `used`, `frozen`（微厘整数）                                                                              | `40d`                                                  |
-| **请求冻结凭证**     | `quota:{q:N}:{yyyyMM}:req:{requestId}` | `Hash`        | `status`, `akCode`, `parentAk`, `frozenAmt`, `actualAmt`, `expireAt`, `billingSource`               | `2h`                                                   |
+| **AK 月账本**     | `quota:{q:N}:{yyyy-MM}:bal:{akCode}`    | `Hash`        | `used`, `frozen`（微厘整数）                                                                              | `40d`                                                  |
+| **请求冻结凭证**     | `quota:{q:N}:{yyyy-MM}:req:{requestId}` | `Hash`        | `status`, `akCode`, `parentAk`, `frozenAmt`, `actualAmt`, `expireAt`, `billingSource`               | `2h`                                                   |
 | **僵尸扫描索引**     | `quota:{q:N}:freeze:zset`              | `ZSet`        | `member`: `requestId\|akCode\|parentAkCode\|month`<br>`score`: `expireAtEpochMs`                    | 常驻无 TTL（正常结算时 `ZREM` 实时清理）                             |
 | **结算落库队列**     | `quota:{q:N}:commit:stream`            | `Stream`      | `requestId`, `akCode`, `parentAk`, `month`, `frozenAmt`, `actualAmt`, `commitType`, `billingSource` | 不设 TTL；按消费组已 `XACK` 水位执行 `XTRIM MINID` + 大 `MAXLEN` 兜底 |
-| **冷启动回源锁**     | `quota:lock:init:{akCode}:{yyyyMM}`    | Redisson Lock | 防账本 Key 缺失时并发回源击穿 MySQL（不参与 Lua，不受 Slot 限制）                                                         | 锁租约 `5s`                                               |
+| **冷启动回源锁**     | `quota:lock:init:{akCode}:{yyyy-MM}`    | Redisson Lock | 防账本 Key 缺失时并发回源击穿 MySQL（不参与 Lua，不受 Slot 限制）                                                         | 锁租约 `5s`                                               |
 | **Reaper 分片锁** | `quota:lock:reaper:{q:N}`              | Redisson Lock | 多实例 `tryLock(0)` 抢分片防重复扫描（不参与 Lua，不受 Slot 限制）                                                       | 锁租约 `30s`                                              |
 
 - **Cluster HashTag 选型与热点定量评估**：
@@ -440,7 +440,7 @@ FOR UPDATE SKIP LOCKED;
 ### 6.1 僵尸冻结回收器（Reaper / Sweeper）
 
 - **为何不能依赖冻结凭证 Key TTL 自动解冻**：
-  - 冻结凭证 Key（`quota:{q:N}:{yyyyMM}:req:{requestId}`）过期删除时，Redis **不会自动扣减**父子 AK 账本里的 `frozen` 计数；反而会销毁“当初冻结了多少金额”的凭据，造成**永久额度泄漏（Quota Leak）**，导致用户在仍有可用额度时被误判 `429`。
+  - 冻结凭证 Key（`quota:{q:N}:{yyyy-MM}:req:{requestId}`）过期删除时，Redis **不会自动扣减**父子 AK 账本里的 `frozen` 计数；反而会销毁“当初冻结了多少金额”的凭据，造成**永久额度泄漏（Quota Leak）**，导致用户在仍有可用额度时被误判 `429`。
 - **过期索引 ZSet 设计（与 4.2 固定分桶 `{q:N}` 对齐）**：
   - **Key 模板**：`quota:{q:N}:freeze:zset`（与账本 Key、请求凭证 Key 共享同一 HashTag `{q:N}`，保证 `FREEZE`/`COMMIT`/`CANCEL` 在单条 Lua 内原子操作零 `CROSSSLOT`）。
   - **Member**：`requestId|akCode|parentAkCode|month`（与 `FREEZE`/`COMMIT`/`CANCEL` 传入参数严格一致，携带账本路由所需字段方便 Reaper 直接拼装 `KEYS[]`）。
@@ -496,7 +496,7 @@ FOR UPDATE SKIP LOCKED;
     1. **Chat 热路径冻结**：`ChatController` → Lua `FREEZE`（`frozen += frozenAmt`，同时 `ZADD` 进过期 ZSet）；若子/父账本任一缺失返回 `NEED_INIT` → 走冷启动回源后再重试 `FREEZE`。
     2. **统一结算/释放**：请求结束（或断流粗估）→ Lua `COMMIT`（`frozen -= frozenAmt`、`used += actualAmt`、`ZREM`、原子 `XADD` 写 Redis Stream）；全渠道失败/未调上游异常走 Lua `CANCEL`（只减 `frozen` + `ZREM`）；`ENFORCE` 下的非 Chat 端点走 Lua `DIRECT_COMMIT`（不减 `frozen`，直接 `used += actualAmt` + 原子 `XADD`）。完成后标 `quotaSettled = true`，`CostLogHandler` 跳过 `CostCounter`。
     3. **后台落库（只写 MySQL，绝不回写 Redis）**：Stream 消费者微批落 MySQL（`INSERT IGNORE` 流水表 + `TreeMap<AkMonthKey, BigDecimal>` 升序聚合 `ON DUPLICATE KEY UPDATE` 更新 `apikey_month_cost` + 写 `billing_outbox_event`）→ `XACK`。
-  - **读路径（已切 `ENFORCE` 的 `rootAkCode` 统一切到读 Redis 实时账本 `quota:{q:N}:{yyyyMM}:bal:{akCode}`；`OFF` 态仍兼容旧读法）**：
+  - **读路径（已切 `ENFORCE` 的 `rootAkCode` 统一切到读 Redis 实时账本 `quota:{q:N}:{yyyy-MM}:bal:{akCode}`；`OFF` 态仍兼容旧读法）**：
     - **准入粗筛**（`MonthQuotaInterceptor` / `RealtimeTtsAdmissionService`）：读 **`used + frozen`**（已确认消费 + 在途冻结），与 `monthQuota` 比较，实时拦截已打满的 AK；
     - **控制台账单展示**（`ApikeyConsoleController`）：读 **`used`**（本月已确认消费，可附带展示 `frozen`）；
     - **读遇 Key 缺失**：同样触发下方冷启动回源流程，安全装载历史余额后再返回。
@@ -508,7 +508,7 @@ FOR UPDATE SKIP LOCKED;
 ```text
 FREEZE / DIRECT_COMMIT / 读路径 检查 EXISTS balKey == 0
   ──▶ 返回 NEED_INIT
-  ──▶ Java 侧对缺失的 AK（子 AK、父 AK 逐个）获取分布式短锁 Redisson RLock (quota:lock:init:{akCode}:{yyyyMM})
+  ──▶ Java 侧对缺失的 AK（子 AK、父 AK 逐个）获取分布式短锁 Redisson RLock (quota:lock:init:{akCode}:{yyyy-MM})
   ──▶ Double-Check：再次检查 Redis 中 balKey 是否存在
         ├─ 已存在：直接释锁并重试 Lua / 读取（说明抢锁期间前序线程已完成初始化）
         └─ 仍为空：查询 MySQL apikey_month_cost 拿到真实已用金额 dbUsed（无行则为 0，经 QuotaAmountConverter 转微厘）
