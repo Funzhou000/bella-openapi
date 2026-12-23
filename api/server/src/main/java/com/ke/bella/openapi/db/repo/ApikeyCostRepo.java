@@ -8,16 +8,26 @@ import java.util.List;
 import javax.annotation.Resource;
 
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.ke.bella.openapi.tables.pojos.ApikeyMonthCostDB;
 import com.ke.bella.openapi.tables.records.ApikeyMonthCostRecord;
+import org.apache.commons.lang3.StringUtils;
 
 @Component
 public class ApikeyCostRepo implements BaseRepo {
     @Resource
     private DSLContext db;
+
+    public ApikeyCostRepo() {
+    }
+
+    @Autowired
+    public ApikeyCostRepo(DSLContext db) {
+        this.db = db;
+    }
 
     @Transactional
     public void insert(String akCode, String month) {
@@ -39,6 +49,44 @@ public class ApikeyCostRepo implements BaseRepo {
                 .and(APIKEY_MONTH_COST.MONTH.eq(month))
                 .execute();
     }
+
+    /**
+     * 原子建行并累加月度消费金额（单位：分）。
+     * <p>
+     * 语义：若 {@code (ak_code, month)} 不存在则原子插入 {@code deltaCents}，否则在原值上累加
+     * {@code amount = amount + deltaCents}，单 SQL 消除月初首次建行竞态。
+     * <p>
+     * 实现契约：
+     * <ul>
+     *     <li>校验 {@code akCode}、{@code month} 非空白，{@code deltaCents} 非 null 且 {@code >= 0}（违者抛 {@link IllegalArgumentException}）；</li>
+     *     <li>当 {@code deltaCents.compareTo(BigDecimal.ZERO) == 0} 时直接幂等返回 0，避免无意义加行锁；</li>
+     *     <li>使用 jOOQ 单条 {@code insertInto(APIKEY_MONTH_COST, ...).values(...).onDuplicateKeyUpdate().set(AMOUNT, AMOUNT.add(deltaCents)).execute()}。</li>
+     * </ul>
+     *
+     * @return MySQL 受影响行数（新插返回 1，冲突累加返回 2，0 元跳过返回 0）
+     */
+    @Transactional
+    public int upsertIncrement(String akCode, String month, BigDecimal deltaCents) {
+		if (StringUtils.isBlank(akCode)) {
+
+			throw new IllegalArgumentException("akCode must not be blank");
+		}
+		if (StringUtils.isBlank(month)) {
+			throw new IllegalArgumentException("month must not be blank");
+		}
+		if (deltaCents == null || deltaCents.compareTo(BigDecimal.ZERO) < 0) {
+			throw new IllegalArgumentException("deltaCents must not be null or negative");
+		}
+		if (deltaCents.compareTo(BigDecimal.ZERO) == 0) {
+			return 0;
+		}
+
+		return db.insertInto(APIKEY_MONTH_COST, APIKEY_MONTH_COST.AK_CODE, APIKEY_MONTH_COST.MONTH, APIKEY_MONTH_COST.AMOUNT)
+				.values(akCode.trim(), month.trim(), deltaCents)
+				.onDuplicateKeyUpdate()
+				.set(APIKEY_MONTH_COST.AMOUNT, APIKEY_MONTH_COST.AMOUNT.add(deltaCents))
+				.execute();
+	}
 
     public BigDecimal queryCost(String akCode, String month) {
         return db.select(APIKEY_MONTH_COST.AMOUNT)

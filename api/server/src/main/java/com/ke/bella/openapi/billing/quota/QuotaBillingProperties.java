@@ -5,8 +5,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -60,6 +64,16 @@ public class QuotaBillingProperties {
      */
     private int imageFixedTokens = 1000;
 
+    /**
+     * Redis Stream 微批消费与 PEL 崩溃恢复配置（PR-3 默认关闭后台轮询）。
+     */
+    private StreamProperties stream = new StreamProperties();
+
+    /**
+     * MySQL Outbox 后台投递配置（PR-3 默认关闭后台轮询）。
+     */
+    private OutboxProperties outbox = new OutboxProperties();
+
     public int getEffectiveShardCount() {
         if(shardCount <= 0) {
             throw new IllegalArgumentException("shardCount must be positive, got: " + shardCount);
@@ -82,5 +96,41 @@ public class QuotaBillingProperties {
             }
         }
         return defaultMaxOutputTokens > 0 ? defaultMaxOutputTokens : FALLBACK_DEFAULT_MAX_OUTPUT_TOKENS;
+    }
+
+    @Data
+    public static class StreamProperties {
+        private String groupName = "quota-commit-cg";
+        private int batchSize = 100;
+        private long pelIdleMs = 30_000L;
+        private int maxDeliveryCount = 5;
+        private int trimMaxLenFallback = 1_000_000;
+        private int trimLimit = 1000;
+        private boolean consumerEnabled = false;
+        private boolean pelRecoveryEnabled = false;
+    }
+
+    @Data
+    public static class OutboxProperties {
+        private static final List<Integer> DEFAULT_BACKOFF_SECONDS =
+                Collections.unmodifiableList(Arrays.asList(5, 30, 120, 600, 1800));
+
+        private int batchSize = 50;
+        private int leaseSeconds = 120;
+        private int maxRetries = 5;
+        private List<Integer> backoffSeconds = new ArrayList<>(DEFAULT_BACKOFF_SECONDS);
+        private boolean relayEnabled = false;
+
+        /**
+         * 根据 1-based 重试次数返回退避秒数；超出数组长度时钳位至最后一项。
+         */
+        public int resolveBackoffSeconds(int retryCount) {
+            List<Integer> schedule = (backoffSeconds == null || backoffSeconds.isEmpty())
+                    ? DEFAULT_BACKOFF_SECONDS
+                    : backoffSeconds;
+            int idx = Math.max(0, Math.min(retryCount - 1, schedule.size() - 1));
+            Integer seconds = schedule.get(idx);
+            return (seconds != null && seconds > 0) ? seconds : DEFAULT_BACKOFF_SECONDS.get(0);
+        }
     }
 }
