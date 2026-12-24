@@ -67,26 +67,25 @@ public class ApikeyCostRepo implements BaseRepo {
      */
     @Transactional
     public int upsertIncrement(String akCode, String month, BigDecimal deltaCents) {
-		if (StringUtils.isBlank(akCode)) {
+        if(StringUtils.isBlank(akCode)) {
+            throw new IllegalArgumentException("akCode must not be blank");
+        }
+        if(StringUtils.isBlank(month)) {
+            throw new IllegalArgumentException("month must not be blank");
+        }
+        if(deltaCents == null || deltaCents.compareTo(BigDecimal.ZERO) < 0) {
+            throw new IllegalArgumentException("deltaCents must not be null or negative");
+        }
+        if(deltaCents.compareTo(BigDecimal.ZERO) == 0) {
+            return 0;
+        }
 
-			throw new IllegalArgumentException("akCode must not be blank");
-		}
-		if (StringUtils.isBlank(month)) {
-			throw new IllegalArgumentException("month must not be blank");
-		}
-		if (deltaCents == null || deltaCents.compareTo(BigDecimal.ZERO) < 0) {
-			throw new IllegalArgumentException("deltaCents must not be null or negative");
-		}
-		if (deltaCents.compareTo(BigDecimal.ZERO) == 0) {
-			return 0;
-		}
-
-		return db.insertInto(APIKEY_MONTH_COST, APIKEY_MONTH_COST.AK_CODE, APIKEY_MONTH_COST.MONTH, APIKEY_MONTH_COST.AMOUNT)
-				.values(akCode.trim(), month.trim(), deltaCents)
-				.onDuplicateKeyUpdate()
-				.set(APIKEY_MONTH_COST.AMOUNT, APIKEY_MONTH_COST.AMOUNT.add(deltaCents))
-				.execute();
-	}
+        return db.insertInto(APIKEY_MONTH_COST, APIKEY_MONTH_COST.AK_CODE, APIKEY_MONTH_COST.MONTH, APIKEY_MONTH_COST.AMOUNT)
+                .values(akCode.trim(), month.trim(), deltaCents)
+                .onDuplicateKeyUpdate()
+                .set(APIKEY_MONTH_COST.AMOUNT, APIKEY_MONTH_COST.AMOUNT.add(deltaCents))
+                .execute();
+    }
 
     public BigDecimal queryCost(String akCode, String month) {
         return db.select(APIKEY_MONTH_COST.AMOUNT)

@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -28,7 +29,6 @@ import org.springframework.stereotype.Component;
 import com.ke.bella.openapi.db.repo.QuotaReconcileDiffRepo;
 
 import lombok.extern.slf4j.Slf4j;
-
 /**
  * Redis Stream PEL 崩溃恢复、毒消息隔离与 {@code XTRIM MINID} 安全裁剪任务。
  * <p>
@@ -120,8 +120,94 @@ public class QuotaStreamPelRecoveryTask {
             String recoveryConsumerName,
             long minIdleMs,
             int batchSize) {
-        // TODO(Funzhou): 实现 PEL 空闲扫描 -> 毒消息先写工单后 XACK -> claim 过户 -> 逐条幂等重放与第 5 次立即转工单
-        throw new UnsupportedOperationException("TODO(Funzhou): implement recoverStreamOnce");
+        if(StringUtils.isBlank(streamKey)) {
+            throw new IllegalArgumentException("streamKey must not be blank");
+        }
+        if(StringUtils.isBlank(recoveryConsumerName)) {
+            throw new IllegalArgumentException("recoveryConsumerName must not be blank");
+        }
+        if(batchSize <= 0) {
+            throw new IllegalArgumentException("batchSize must be positive, got: " + batchSize);
+        }
+        if(minIdleMs < 0) {
+            throw new IllegalArgumentException("minIdleMs must be non-negative, got: " + minIdleMs);
+        }
+
+        String groupName = properties.getStream().getGroupName();
+        int maxDeliveryCount = properties.getStream().getMaxDeliveryCount();
+        RStream<String, String> stream = redissonClient.getStream(streamKey, StringCodec.INSTANCE);
+
+        // 获取空闲的待处理条目
+        List<PendingEntry> pendingEntries = listIdlePendingEntries(stream, groupName, minIdleMs, batchSize);
+        if(pendingEntries == null || pendingEntries.isEmpty()) {
+            return QuotaPelRecoveryResult.empty();
+        }
+
+        // 分区与局部统计变量（单例 Bean 必须用局部变量保证线程安全）
+        int claimedCount = 0;
+        int recovered = 0;
+        int poisoned = 0;
+        int failed = 0;
+        Map<StreamMessageId, Long> preDeliveryCounts = new LinkedHashMap<>();
+        List<StreamMessageId> claimIds = new ArrayList<>();
+        for(PendingEntry entry : pendingEntries) {
+            long deliveryCount = extractDeliveryCount(entry);
+            if(deliveryCount >= maxDeliveryCount) {
+                quarantinePoisonMessage(stream, streamKey, groupName, entry.getId(), deliveryCount, null,
+                        "exceeded maxDeliveryCount=" + maxDeliveryCount);
+                poisoned++;
+            } else {
+                preDeliveryCounts.put(entry.getId(), deliveryCount);
+                claimIds.add(entry.getId());
+            }
+        }
+
+        // XCLAIM 批量原子过户并逐条重放
+        if(!claimIds.isEmpty()) {
+            Map<StreamMessageId, Map<String, String>> claimed = stream.claim(
+                    groupName, recoveryConsumerName, minIdleMs, TimeUnit.MILLISECONDS,
+                    claimIds.toArray(new StreamMessageId[0]));
+            if(claimed != null && !claimed.isEmpty()) {
+                claimedCount = claimed.size();
+                for(Map.Entry<StreamMessageId, Map<String, String>> entry : claimed.entrySet()) {
+                    StreamMessageId id = entry.getKey();
+                    Map<String, String> fields = entry.getValue();
+                    boolean success = false;
+                    String failReason = null;
+                    try {
+                        QuotaCommitBatchResult result = batchProcessor.process(streamKey, Collections.singletonMap(id, fields));
+                        if(result != null && result.getAcked() > 0) {
+                            recovered++;
+                            success = true;
+                        } else {
+                            failReason = (result != null && result.getMalformed() > 0)
+                                    ? "malformed stream message"
+                                    : "message not acked after recovery";
+                        }
+                    } catch (RuntimeException e) {
+                        failReason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                        log.warn("PEL recovery failed for streamKey={}, msgId={}", streamKey, id, e);
+                    }
+                    if(!success) {
+                        failed++;
+                        long newDeliveryCount = preDeliveryCounts.getOrDefault(id, 1L) + 1L;
+                        if(newDeliveryCount >= maxDeliveryCount) {
+                            quarantinePoisonMessage(stream, streamKey, groupName, id, newDeliveryCount, fields, failReason);
+                            poisoned++;
+                        }
+                    }
+                }
+            }
+        }
+
+        return QuotaPelRecoveryResult.builder()
+                .scannedPending(pendingEntries.size())
+                .claimed(claimedCount)
+                .recovered(recovered)
+                .poisoned(poisoned)
+                .failed(failed)
+                .trimmed(0L)
+                .build();
     }
 
     /**
