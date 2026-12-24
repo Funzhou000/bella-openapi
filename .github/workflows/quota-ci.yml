@@ -47,7 +47,7 @@ jobs:
           if-no-files-found: ignore
 
   integration-test:
-    name: Integration Tests (JDK 8 + Redis 6.2)
+    name: Integration Tests (JDK 8 + Redis 6.2 + MySQL 8.0)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -60,6 +60,20 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: "123456"
+          MYSQL_DATABASE: bella_openapi
+          MYSQL_USER: bella_user
+          MYSQL_PASSWORD: "123456"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ubella_user -p123456"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,11 +85,21 @@ jobs:
           java-version: '8'
           cache: 'maven'
 
-      - name: Run quota Redis integration tests
+      - name: Initialize MySQL 8.0 quota billing tables
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u bella_user -p123456 bella_openapi < api/server/sql/01-apikey.sql
+          mysql -h 127.0.0.1 -P 3306 -u bella_user -p123456 bella_openapi < api/server/sql/32-20261220_quota_billing.sql
+
+      - name: Run quota Redis & MySQL integration tests
         env:
           BELLA_REDIS_HOST: 127.0.0.1
           BELLA_REDIS_PORT: 6379
           BELLA_REDIS_PASSWORD: ""
+          BELLA_MYSQL_HOST: 127.0.0.1
+          BELLA_MYSQL_PORT: 3306
+          BELLA_MYSQL_DB: bella_openapi
+          BELLA_MYSQL_USER: bella_user
+          BELLA_MYSQL_PASSWORD: "123456"
         run: |
           mvn -f api/pom.xml test -pl server -am -B \
             -DfailIfNoTests=false \
