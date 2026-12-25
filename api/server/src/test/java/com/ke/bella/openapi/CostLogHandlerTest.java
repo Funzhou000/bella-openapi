@@ -13,6 +13,7 @@ import com.ke.bella.openapi.protocol.OpenapiResponse;
 import com.ke.bella.openapi.protocol.completion.CompletionLogHandler;
 import com.ke.bella.openapi.protocol.completion.CompletionResponse;
 import com.ke.bella.openapi.protocol.cost.CostCounter;
+import com.ke.bella.openapi.protocol.cost.CostDetails;
 import com.ke.bella.openapi.protocol.log.CostLogHandler;
 import com.ke.bella.openapi.protocol.log.LogEvent;
 
@@ -217,5 +218,41 @@ public class CostLogHandlerTest {
         Assertions.assertEquals(0, new BigDecimal("110").compareTo(processData.getCost()));
         Assertions.assertEquals(1, recordCount.get());
         Assertions.assertEquals(110, result.doubleValue());
+    }
+
+    @Test
+    public void shouldSkipCostCounterAndPreserveCostWhenQuotaSettled() throws Exception {
+        final AtomicDouble result = new AtomicDouble(0);
+        AtomicInteger recordCount = new AtomicInteger(0);
+        CostCounter.CostRecorder recorder = (apikey, month, cost) -> {
+            recordCount.incrementAndGet();
+            result.getAndAdd(cost.doubleValue());
+        };
+        CostCounter costCounter = new CostCounter(recorder);
+        CostLogHandler costLogHandler = new CostLogHandler(costCounter, endpoint -> null);
+
+        BigDecimal settledCost = new BigDecimal("12.3400");
+        CostDetails settledDetails = CostDetails.builder().totalCost(settledCost).build();
+
+        EndpointProcessData processData = new EndpointProcessData();
+        processData.setInnerLog(true);
+        processData.setQuotaSettled(true);
+        processData.setEndpoint("/v1/chat/completions");
+        processData.setAkCode(UUID.randomUUID().toString());
+        processData.setParentAkCode(UUID.randomUUID().toString());
+        processData.setPriceInfo("{\"tiers\":[{\"inputRangePrice\":{\"minToken\":0,\"maxToken\":2147483647,\"input\":10,\"output\":20}}]}");
+        processData.setUsage(JacksonUtils.toMap("{\"prompt_tokens\":5000,\"completion_tokens\":3000}"));
+        processData.setCost(settledCost);
+        processData.setCostDetails(settledDetails);
+
+        LogEvent logEvent = new LogEvent();
+        logEvent.setData(processData);
+        costLogHandler.onEvent(logEvent, 1, true);
+        costCounter.flush();
+
+        Assertions.assertEquals(0, recordCount.get());
+        Assertions.assertEquals(0.0, result.doubleValue());
+        Assertions.assertEquals(0, settledCost.compareTo(processData.getCost()));
+        Assertions.assertSame(settledDetails, processData.getCostDetails());
     }
 }
