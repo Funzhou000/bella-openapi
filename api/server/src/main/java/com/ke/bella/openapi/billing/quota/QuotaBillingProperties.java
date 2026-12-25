@@ -23,6 +23,8 @@ import java.util.Set;
 public class QuotaBillingProperties {
 
     private static final int FALLBACK_DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+    private static final long DEFAULT_NON_STREAM_FREEZE_EXPIRE_MS = 5L * 60 * 1000;
+    private static final long DEFAULT_STREAM_FREEZE_EXPIRE_MS = 35L * 60 * 1000;
 
     /**
      * 全局模式总开关。设为 OFF 时拥有最高回滚优先级，覆盖白名单与灰度百分比。
@@ -65,6 +67,16 @@ public class QuotaBillingProperties {
     private int imageFixedTokens = 1000;
 
     /**
+     * 非流式请求预冻结过期时间（毫秒，默认 5 分钟）。
+     */
+    private long nonStreamFreezeExpireMs = DEFAULT_NON_STREAM_FREEZE_EXPIRE_MS;
+
+    /**
+     * SSE 流式请求预冻结过期时间（毫秒，默认 35 分钟，高于 30 分钟 SSE 超时）。
+     */
+    private long streamFreezeExpireMs = DEFAULT_STREAM_FREEZE_EXPIRE_MS;
+
+    /**
      * Redis Stream 微批消费与 PEL 崩溃恢复配置（PR-3 默认关闭后台轮询）。
      */
     private StreamProperties stream = new StreamProperties();
@@ -73,6 +85,14 @@ public class QuotaBillingProperties {
      * MySQL Outbox 后台投递配置（PR-3 默认关闭后台轮询）。
      */
     private OutboxProperties outbox = new OutboxProperties();
+
+    public long getEffectiveNonStreamFreezeExpireMs() {
+        return nonStreamFreezeExpireMs > 0L ? nonStreamFreezeExpireMs : DEFAULT_NON_STREAM_FREEZE_EXPIRE_MS;
+    }
+
+    public long getEffectiveStreamFreezeExpireMs() {
+        return streamFreezeExpireMs > 0L ? streamFreezeExpireMs : DEFAULT_STREAM_FREEZE_EXPIRE_MS;
+    }
 
     public int getEffectiveShardCount() {
         if(shardCount <= 0) {

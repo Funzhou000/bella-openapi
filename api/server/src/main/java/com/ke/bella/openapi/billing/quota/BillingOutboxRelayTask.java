@@ -126,7 +126,8 @@ public class BillingOutboxRelayTask {
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.outbox.poll-interval-ms:1000}")
     public void scheduledRelay() {
-        if(properties.getMode() == QuotaMode.OFF || !properties.getOutbox().isRelayEnabled()) {
+        // 遵循 RFC 7.4「只关入口、绝不停后台」：回滚切 mode=OFF 时仍须继续投递在途 Outbox 事件
+        if(!properties.getOutbox().isRelayEnabled()) {
             return;
         }
         try {

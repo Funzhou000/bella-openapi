@@ -269,7 +269,8 @@ public class QuotaCommitStreamConsumer {
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.stream.poll-interval-ms:200}")
     public void scheduledConsumeAllShards() {
-        if(properties.getMode() == QuotaMode.OFF || !properties.getStream().isConsumerEnabled()) {
+        // 遵循 RFC 7.4「只关入口、绝不停后台」：回滚切 mode=OFF 时仍须继续排空在途 Stream 小票
+        if(!properties.getStream().isConsumerEnabled()) {
             return;
         }
         int shardCount = properties.getEffectiveShardCount();

@@ -395,7 +395,8 @@ public class QuotaStreamPelRecoveryTask {
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.stream.pel-interval-ms:15000}")
     public void scheduledRecoverAndTrimAllShards() {
-        if(properties.getMode() == QuotaMode.OFF || !properties.getStream().isPelRecoveryEnabled()) {
+        // 遵循 RFC 7.4「只关入口、绝不停后台」：回滚切 mode=OFF 时仍须继续接管 PEL 并安全裁剪
+        if(!properties.getStream().isPelRecoveryEnabled()) {
             return;
         }
         int shardCount = properties.getEffectiveShardCount();

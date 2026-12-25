@@ -18,6 +18,9 @@
 --   ARGV[7]: billingSource（UPSTREAM_USAGE / ESTIMATED_ON_ABORT）
 --   ARGV[8]: isShadow（'1' = 影子模式绝不 XADD，'0' = 正式写入 Stream）
 --   ARGV[9]: reqTtlSeconds（凭证 TTL，默认 2h = 7200）
+--   ARGV[10]: endpoint（可选，默认空串 ''）
+--   ARGV[11]: model（可选，默认空串 ''）
+--   ARGV[12]: channelCode（可选，默认空串 ''）
 --
 -- 返回值契约 (MULTI):
 --   {'OK', 'IDEMPOTENT'}
@@ -44,6 +47,9 @@ local zsetMember = ARGV[6]
 local billingSource = ARGV[7]
 local isShadow = ARGV[8]
 local reqTtlSeconds = tonumber(ARGV[9])
+local endpoint = ARGV[10] or ''
+local model = ARGV[11] or ''
+local channelCode = ARGV[12] or ''
 
 if not actualAmt or actualAmt < 0 then
     return redis.error_reply('ERR invalid actualAmt')
@@ -65,7 +71,7 @@ local function safeDecrFrozen(balKey, delta)
     end
 end
 
--- 辅助函数 2：非影子模式下写入结算 Stream（包含全部 8 个标准字段）
+-- 辅助函数 2：非影子模式下写入结算 Stream（包含 8 个标准字段 + 3 个可选元数据字段）
 local function emitStreamIfNotShadow(frozenAmt, commitType)
     if isShadow ~= '1' then
         redis.call('XADD', streamKey, '*',
@@ -76,7 +82,10 @@ local function emitStreamIfNotShadow(frozenAmt, commitType)
             'frozenAmt', string.format('%.0f', frozenAmt),
             'actualAmt', actualAmtRaw,
             'commitType', commitType,
-            'billingSource', billingSource)
+            'billingSource', billingSource,
+            'endpoint', endpoint,
+            'model', model,
+            'channelCode', channelCode)
     end
 end
 

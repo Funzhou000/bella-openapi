@@ -19,4 +19,10 @@ public class QuotaDirectCommitRequest {
     long actualMicroCents;
 
     String billingSource;
+
+    String endpoint;
+
+    String model;
+
+    String channelCode;
 }
