@@ -14,8 +14,16 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+
+import com.ke.bella.openapi.protocol.completion.CompletionResponse;
+import com.ke.bella.openapi.protocol.completion.Message;
+import com.ke.bella.openapi.protocol.log.EndpointLogger;
 
 public class StreamCompletionCallbackTest {
 
@@ -51,6 +59,62 @@ public class StreamCompletionCallbackTest {
         assertEquals("[DONE]", callback.events.get(0));
         assertTrue(callback.events.stream().noneMatch(event -> event instanceof StreamCompletionResponse
                 && ((StreamCompletionResponse) event).getSensitive() != null));
+        assertTrue(callback.processData.isQuotaStream());
+        assertTrue(callback.processData.isQuotaStreamDone());
+        assertFalse(callback.processData.isQuotaStreamAborted());
+    }
+
+    @Test
+    public void midStreamFinishWithoutDoneLeavesQuotaStreamDoneFalseAndPreservesDeliveredChoices() {
+        EndpointLogger mockLogger = mock(EndpointLogger.class);
+        EndpointProcessData data = new EndpointProcessData();
+        data.setRequestId("req_eof_abort");
+        StreamCompletionCallback callback = new StreamCompletionCallback(null, data, null, mockLogger, null);
+
+        callback.callback(textChunk("Bella"));
+        callback.callback(textChunk(" gateway"));
+        callback.finish();
+
+        verify(mockLogger).log(data);
+        assertTrue(data.isQuotaStream());
+        assertFalse(data.isQuotaStreamDone());
+        assertFalse(data.isQuotaStreamAborted());
+        assertTrue(data.getResponse() instanceof CompletionResponse);
+        CompletionResponse resp = (CompletionResponse) data.getResponse();
+        assertNotNull(resp.getChoices());
+        assertEquals("Bella gateway", resp.getChoices().get(0).content());
+    }
+
+    @Test
+    public void midStreamFinishWithExceptionMarksQuotaStreamAbortedAndPreservesDeliveredChoices() {
+        EndpointLogger mockLogger = mock(EndpointLogger.class);
+        EndpointProcessData data = new EndpointProcessData();
+        data.setRequestId("req_rst_abort");
+        StreamCompletionCallback callback = new StreamCompletionCallback(null, data, null, mockLogger, null);
+
+        callback.callback(textChunk("Bella"));
+        callback.callback(textChunk(" streaming"));
+        callback.finish(new BellaException.ChannelException(502, "connection reset"));
+
+        verify(mockLogger).log(data);
+        assertTrue(data.isQuotaStream());
+        assertFalse(data.isQuotaStreamDone());
+        assertTrue(data.isQuotaStreamAborted());
+        CompletionResponse resp = (CompletionResponse) data.getResponse();
+        assertNotNull(resp.getError());
+        assertEquals("Bella streaming", resp.getChoices().get(0).content());
+    }
+
+    private static StreamCompletionResponse textChunk(String content) {
+        return StreamCompletionResponse.builder()
+                .id("chatcmpl-test")
+                .model("mock-gpt-4o")
+                .choices(java.util.Collections.singletonList(
+                        StreamCompletionResponse.Choice.builder()
+                                .index(0)
+                                .delta(Message.builder().role("assistant").content(content).build())
+                                .build()))
+                .build();
     }
 
     private static class CollectingStreamCompletionCallback extends StreamCompletionCallback {

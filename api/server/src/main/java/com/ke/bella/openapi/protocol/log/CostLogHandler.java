@@ -33,6 +33,10 @@ public class CostLogHandler implements EventHandler<LogEvent> {
     @Override
     public void onEvent(LogEvent event, long sequence, boolean endOfBatch) throws Exception {
         EndpointProcessData log = event.getData();
+        // ENFORCE 新链路已在 EndpointLogger 同步段完成算费与 Redis 原子入账，此处直接短路防 CostCounter 双扣
+        if(log == null || log.isQuotaSettled()) {
+            return;
+        }
         BigDecimal cost = BigDecimal.ZERO;
         CostDetails costDetails = null;
         if(log.isInnerLog()) {
@@ -92,7 +96,7 @@ public class CostLogHandler implements EventHandler<LogEvent> {
         String fetchCosetScript(String endpoint);
     }
 
-    private static CostDetails applyDiscount(CostDetails costDetails, BigDecimal discount) {
+    public static CostDetails applyDiscount(CostDetails costDetails, BigDecimal discount) {
         if(costDetails == null) {
             return null;
         }

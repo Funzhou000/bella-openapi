@@ -53,6 +53,9 @@ public class StreamCompletionCallback implements Callbacks.StreamCompletionCallb
         this.responseBuffer = new CompletionResponse();
         responseBuffer.setCreated(DateTimeUtils.getCurrentSeconds());
         this.choiceBuffer = new HashMap<>();
+        if(this.processData != null) {
+            this.processData.setQuotaStream(true);
+        }
     }
 
     @Override
@@ -91,6 +94,9 @@ public class StreamCompletionCallback implements Callbacks.StreamCompletionCallb
             return;
         }
 
+        if(processData != null) {
+            processData.setQuotaStreamDone(true);
+        }
         send("[DONE]");
     }
 
@@ -103,6 +109,9 @@ public class StreamCompletionCallback implements Callbacks.StreamCompletionCallb
 
     @Override
     public void finish(BellaException exception) {
+        if(processData != null) {
+            processData.setQuotaStreamAborted(true);
+        }
         if(safetyChecker.isBlocked()) {
             log();
             return;
@@ -191,6 +200,9 @@ public class StreamCompletionCallback implements Callbacks.StreamCompletionCallb
 
     protected void handleBlock(BellaException.SafetyCheckException e) {
         safetyChecker.markBlocked();
+        if(processData != null) {
+            processData.setQuotaStreamAborted(true);
+        }
         log.warn("流式安全检测拦截，中断流: requestId={}", processData.getRequestId());
 
         StreamCompletionResponse filterResponse = StreamCompletionResponse.builder()
@@ -208,6 +220,9 @@ public class StreamCompletionCallback implements Callbacks.StreamCompletionCallb
                 .sensitive(e.getSensitive())
                 .build();
         send(filterResponse);
+        if(processData != null) {
+            processData.setQuotaStreamDone(true);
+        }
         send("[DONE]");
     }
 

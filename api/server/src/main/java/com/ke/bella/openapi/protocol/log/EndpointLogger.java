@@ -1,6 +1,7 @@
 package com.ke.bella.openapi.protocol.log;
 
 import com.ke.bella.openapi.EndpointProcessData;
+import com.ke.bella.openapi.billing.quota.QuotaSettlementService;
 import com.lmax.disruptor.RingBuffer;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,6 +19,8 @@ public class EndpointLogger {
     private RingBuffer<LogEvent> ringBuffer;
     @Autowired
     private List<EndpointLogHandler> logHandlers;
+    @Autowired(required = false)
+    private QuotaSettlementService quotaSettlementService;
     private Map<String, EndpointLogHandler> handlerMap;
     @Value("${openapi.log.repo:consoleLogRepo}")
     private String logRepo;
@@ -39,6 +42,9 @@ public class EndpointLogger {
         EndpointLogHandler handler = handlerMap.get(log.getEndpoint());
         if(handler != null) {
             handler.process(log);
+        }
+        if(quotaSettlementService != null) {
+            quotaSettlementService.settle(log);
         }
         long sequence = ringBuffer.next();
         LogEvent event = ringBuffer.get(sequence);
