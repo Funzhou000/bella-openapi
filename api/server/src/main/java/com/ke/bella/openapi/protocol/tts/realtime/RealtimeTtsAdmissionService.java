@@ -41,20 +41,29 @@ public class RealtimeTtsAdmissionService {
         return channel;
     }
 
+    private static final BigDecimal CENTS_PER_YUAN = BigDecimal.valueOf(100);
+
     private void checkMonthQuota(ApikeyInfo apikey) {
-        if(apikey.getParentInfo() == null || apikey.getMonthQuota().doubleValue() > 0) {
-            BigDecimal cost = apikeyService.loadCost(apikey.getCode(), DateTimeUtils.getCurrentMonth());
-            double costVal = cost.doubleValue() / 100.0;
-            if(apikey.getMonthQuota().doubleValue() <= costVal) {
-                throw new BellaException.RateLimitException("已达每月额度上限, limit:" + apikey.getMonthQuota() + ", cost:" + costVal);
+        String currentMonth = DateTimeUtils.getCurrentMonth();
+        if(apikey.getParentInfo() == null
+                || (apikey.getMonthQuota() != null && apikey.getMonthQuota().compareTo(BigDecimal.ZERO) > 0)) {
+            BigDecimal quotaYuan = apikey.getMonthQuota() == null ? BigDecimal.ZERO : apikey.getMonthQuota();
+            BigDecimal costCents = apikeyService.loadAdmissionCost(apikey.getCode(), apikey.getParentCode(), currentMonth);
+            BigDecimal safeCostCents = costCents == null ? BigDecimal.ZERO : costCents;
+            if(safeCostCents.compareTo(quotaYuan.multiply(CENTS_PER_YUAN)) >= 0) {
+                throw new BellaException.RateLimitException(
+                        "已达每月额度上限, limit:" + quotaYuan + ", cost:" + safeCostCents.movePointLeft(2));
             }
         }
         if(apikey.getParentInfo() != null) {
-            BigDecimal quota = apikey.getParentInfo().getMonthQuota();
-            BigDecimal cost = apikeyService.loadCost(apikey.getParentCode(), DateTimeUtils.getCurrentMonth());
-            double costVal = cost.doubleValue() / 100.0;
-            if(quota.doubleValue() <= costVal) {
-                throw new BellaException.RateLimitException("主ak的总额度已达上限, limit:" + quota + ", cost:" + costVal);
+            BigDecimal parentQuotaYuan = apikey.getParentInfo().getMonthQuota() == null
+                    ? BigDecimal.ZERO
+                    : apikey.getParentInfo().getMonthQuota();
+            BigDecimal parentCostCents = apikeyService.loadAdmissionCost(apikey.getParentCode(), "", currentMonth);
+            BigDecimal safeParentCostCents = parentCostCents == null ? BigDecimal.ZERO : parentCostCents;
+            if(safeParentCostCents.compareTo(parentQuotaYuan.multiply(CENTS_PER_YUAN)) >= 0) {
+                throw new BellaException.RateLimitException(
+                        "主ak的总额度已达上限, limit:" + parentQuotaYuan + ", cost:" + safeParentCostCents.movePointLeft(2));
             }
         }
     }
