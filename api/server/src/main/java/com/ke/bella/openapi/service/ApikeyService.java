@@ -4,7 +4,6 @@ import com.alicp.jetcache.CacheManager;
 import com.alicp.jetcache.anno.CacheInvalidate;
 import com.alicp.jetcache.anno.CachePenetrationProtect;
 import com.alicp.jetcache.anno.CacheType;
-import com.alicp.jetcache.anno.CacheUpdate;
 import com.alicp.jetcache.anno.Cached;
 import com.alicp.jetcache.template.QuickConfig;
 import com.ke.bella.openapi.BellaContext;
@@ -21,6 +20,13 @@ import com.ke.bella.openapi.apikey.ApikeyTransferLog;
 import com.ke.bella.openapi.apikey.SubApikeyUpdateOp;
 import com.ke.bella.openapi.apikey.TransferApikeyOwnerOp;
 import com.ke.bella.openapi.billing.BillingOps;
+import com.ke.bella.openapi.billing.quota.QuotaAmountConverter;
+import com.ke.bella.openapi.billing.quota.QuotaBalanceSnapshot;
+import com.ke.bella.openapi.billing.quota.QuotaBillingProperties;
+import com.ke.bella.openapi.billing.quota.QuotaMode;
+import com.ke.bella.openapi.billing.quota.QuotaRouteDecision;
+import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
+import com.ke.bella.openapi.billing.quota.RedisQuotaLedgerService;
 import com.ke.bella.openapi.common.EntityConstants;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.common.exception.BizParamCheckException;
@@ -39,6 +45,7 @@ import com.ke.bella.openapi.tables.pojos.ApikeyDB;
 import com.ke.bella.openapi.tables.pojos.ApikeyMonthCostDB;
 import com.ke.bella.openapi.tables.pojos.ApikeyRoleDB;
 import com.ke.bella.openapi.tables.pojos.UserDB;
+import com.ke.bella.openapi.utils.DateTimeUtils;
 import com.ke.bella.openapi.utils.EncryptUtils;
 import com.ke.bella.openapi.utils.JacksonUtils;
 import com.ke.bella.openapi.utils.MatchUtils;
@@ -123,6 +130,12 @@ public class ApikeyService {
     private AkPermissionChecker akPermissionChecker;
     @Autowired
     private QpsLimiterManager qpsLimiterManager;
+    @Autowired(required = false)
+    private QuotaRouteResolver quotaRouteResolver;
+    @Autowired(required = false)
+    private RedisQuotaLedgerService redisQuotaLedgerService;
+    @Autowired(required = false)
+    private QuotaBillingProperties quotaBillingProperties;
     private static final String apikeyCacheKey = "apikey:sha:";
     private static final int MAX_QPS_LIMIT = 200;
 
@@ -476,7 +489,7 @@ public class ApikeyService {
     }
 
     @Transactional
-    @CacheUpdate(name = "apikey:cost:month:", key = "#akCode + ':' + #month", value = "#result")
+    @CacheInvalidate(name = "apikey:cost:month:", key = "#akCode + ':' + #month")
     public BigDecimal recordCost(String akCode, String month, BigDecimal cost) {
         BigDecimal amount = apikeyCostRepo.queryCost(akCode, month);
         if(amount == null) {
@@ -486,12 +499,89 @@ public class ApikeyService {
         return apikeyCostRepo.queryCost(akCode, month);
     }
 
+    /**
+     * 准入粗筛专用读口（单位：分）：
+     * <ul>
+     *     <li>当月且命中 {@code ENFORCE}：读 Redis 实时账本 <b>{@code used + frozen}</b>（防止长流式在途冻结或非 Chat 端点打穿额度）；</li>
+     *     <li>{@code OFF} / {@code SHADOW} / 历史非当月：通过 Spring 代理走 {@link #loadLegacyCost(String, String)}。</li>
+     * </ul>
+     */
+    public BigDecimal loadAdmissionCost(String akCode, String parentAkCode, String month) {
+        QuotaBalanceSnapshot snapshot = loadRealtimeBalanceSnapshot(akCode, parentAkCode, month);
+        if(snapshot != null) {
+            return QuotaAmountConverter.microCentsToCents(snapshot.getTotalMicroCents());
+        }
+        return loadLegacyCostThroughProxy(akCode, month);
+    }
+
+    /**
+     * 控制台账单展示专用读口（单位：分）：
+     * <ul>
+     *     <li>当月且命中 {@code ENFORCE}：读 Redis 实时账本 <b>{@code used}</b>（已确认消费，不含临时预占 {@code frozen}）；</li>
+     *     <li>{@code OFF} / {@code SHADOW} / 历史非当月：通过 Spring 代理走 {@link #loadLegacyCost(String, String)}。</li>
+     * </ul>
+     */
+    public BigDecimal loadConfirmedCost(String akCode, String parentAkCode, String month) {
+        QuotaBalanceSnapshot snapshot = loadRealtimeBalanceSnapshot(akCode, parentAkCode, month);
+        if(snapshot != null) {
+            return QuotaAmountConverter.microCentsToCents(snapshot.getUsedMicroCents());
+        }
+        return loadLegacyCostThroughProxy(akCode, month);
+    }
+
+    /**
+     * 兼容历史调用方的 2 参数读口（入口不挂 {@code @Cached}，避免 Spring AOP 拦截阻断 {@code ENFORCE} 实时读）：
+     * <ul>
+     *     <li>历史非当月、配额组件未注入或全局 {@code mode == OFF}：零额外 DB 查询，直走 {@link #loadLegacyCostThroughProxy}；</li>
+     *     <li>否则查询 {@code apikeyRepo.queryByCode(akCode)} 解析 {@code parentCode}，委托 {@link #loadConfirmedCost}。</li>
+     * </ul>
+     */
+    public BigDecimal loadCost(String akCode, String month) {
+        if(StringUtils.isBlank(akCode) || !DateTimeUtils.isCurrentMonth(month)
+                || quotaRouteResolver == null || redisQuotaLedgerService == null
+                || (quotaBillingProperties != null
+                        && (quotaBillingProperties.getMode() == null || quotaBillingProperties.getMode() == QuotaMode.OFF))) {
+            return loadLegacyCostThroughProxy(akCode, month);
+        }
+        ApikeyInfo info = apikeyRepo != null ? apikeyRepo.queryByCode(akCode) : null;
+        String parentCode = info != null ? StringUtils.defaultString(info.getParentCode()) : "";
+        return loadConfirmedCost(akCode, parentCode, month);
+    }
+
+    /**
+     * 当月且命中 {@code ENFORCE} 时返回实时 Redis 账本快照（单次 RTT 同时获取 {@code used} 与 {@code frozen}）；
+     * {@code OFF}/{@code SHADOW}/历史月份返回 {@code null}。
+     */
+    public QuotaBalanceSnapshot loadRealtimeBalanceSnapshot(String akCode, String parentAkCode, String month) {
+        QuotaRouteDecision route = resolveEnforceRouteForCurrentMonth(akCode, parentAkCode, month);
+        if(route == null) {
+            return null;
+        }
+        return redisQuotaLedgerService.readBalance(route, akCode, month);
+    }
+
     @Cached(name = "apikey:cost:month:", key = "#akCode + ':' + #month", expire = 31 * 24
             * 3600, condition = "T(com.ke.bella.openapi.utils.DateTimeUtils).isCurrentMonth(#month)")
     @CachePenetrationProtect(timeout = 5)
-    public BigDecimal loadCost(String akCode, String month) {
+    public BigDecimal loadLegacyCost(String akCode, String month) {
         BigDecimal amount = apikeyCostRepo.queryCost(akCode, month);
         return amount == null ? BigDecimal.ZERO : amount;
+    }
+
+    protected BigDecimal loadLegacyCostThroughProxy(String akCode, String month) {
+        if(applicationContext != null) {
+            return applicationContext.getBean(ApikeyService.class).loadLegacyCost(akCode, month);
+        }
+        return loadLegacyCost(akCode, month);
+    }
+
+    protected QuotaRouteDecision resolveEnforceRouteForCurrentMonth(String akCode, String parentAkCode, String month) {
+        if(StringUtils.isBlank(akCode) || !DateTimeUtils.isCurrentMonth(month)
+                || quotaRouteResolver == null || redisQuotaLedgerService == null) {
+            return null;
+        }
+        QuotaRouteDecision route = quotaRouteResolver.resolve(akCode, parentAkCode);
+        return (route != null && route.isEnforce()) ? route : null;
     }
 
     public List<ApikeyMonthCostDB> queryBillingsByAkCode(String akCode) {

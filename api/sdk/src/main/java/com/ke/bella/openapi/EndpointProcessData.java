@@ -143,6 +143,30 @@ public class EndpointProcessData {
     @JsonIgnore
     private String sessionId;
 
+    // ========== 配额预冻结与同步结算上下文（与 billingSkipped 严格独立，api/sdk 零反依赖 api/server） ==========
+    @JsonIgnore
+    private boolean quotaFrozen;
+    @JsonIgnore
+    private volatile boolean quotaSettled;
+    @JsonIgnore
+    private boolean quotaCancelled;
+    @JsonIgnore
+    private String quotaMonth;
+    @JsonIgnore
+    private String quotaFreezeMode;
+    @JsonIgnore
+    private Integer quotaEstimatedInputTokens;
+    @JsonIgnore
+    private boolean quotaUpstreamSucceeded;
+    @JsonIgnore
+    private Object quotaUpstreamUsage;
+    @JsonIgnore
+    private boolean quotaStream;
+    @JsonIgnore
+    private boolean quotaStreamDone;
+    @JsonIgnore
+    private boolean quotaStreamAborted;
+
     public void setApikeyInfo(ApikeyInfo ak) {
         this.setApikey(ak.getApikey());
         this.setAkCode(ak.getCode());

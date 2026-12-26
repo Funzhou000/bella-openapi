@@ -1,6 +1,7 @@
 package com.ke.bella.openapi.endpoints;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
@@ -8,6 +9,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import com.ke.bella.queue.QueueClient;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +23,16 @@ import com.ke.bella.openapi.BellaContext;
 import com.ke.bella.openapi.EndpointContext;
 import com.ke.bella.openapi.EndpointProcessData;
 import com.ke.bella.openapi.annotations.EndpointAPI;
+import com.ke.bella.openapi.apikey.ApikeyInfo;
+import com.ke.bella.openapi.billing.quota.QuotaAmountConverter;
+import com.ke.bella.openapi.billing.quota.QuotaBillingProperties;
+import com.ke.bella.openapi.billing.quota.QuotaCancelRequest;
+import com.ke.bella.openapi.billing.quota.QuotaEstimator;
+import com.ke.bella.openapi.billing.quota.QuotaFreezeRequest;
+import com.ke.bella.openapi.billing.quota.QuotaFreezeResult;
+import com.ke.bella.openapi.billing.quota.QuotaRouteDecision;
+import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
+import com.ke.bella.openapi.billing.quota.RedisQuotaLedgerService;
 import com.ke.bella.openapi.common.exception.BizParamCheckException;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.endpoints.async.AsyncExecutor;
@@ -44,6 +56,7 @@ import com.ke.bella.openapi.safety.SafetyCheckHelper;
 import com.ke.bella.openapi.safety.SafetyCheckRequest;
 import com.ke.bella.openapi.service.EndpointDataService;
 import com.ke.bella.openapi.tables.pojos.ChannelDB;
+import com.ke.bella.openapi.utils.DateTimeUtils;
 import com.ke.bella.openapi.utils.JacksonUtils;
 import com.ke.bella.openapi.utils.SseHelper;
 
@@ -76,6 +89,14 @@ public class ChatController {
     private QueueClient queueClient;
     @Autowired
     private AsyncExecutor asyncExecutor;
+    @Autowired(required = false)
+    private QuotaRouteResolver quotaRouteResolver;
+    @Autowired(required = false)
+    private QuotaEstimator quotaEstimator;
+    @Autowired(required = false)
+    private RedisQuotaLedgerService redisQuotaLedgerService;
+    @Autowired(required = false)
+    private QuotaBillingProperties quotaBillingProperties;
 
     @PostMapping("/completions")
     public Object completion(HttpServletRequest httpRequest, HttpServletResponse httpResponse) throws IOException {
@@ -153,6 +174,7 @@ public class ChatController {
 
         EndpointProcessData processData = EndpointContext.getProcessData();
         List<ChannelDB> channels = router.routeCandidates(endpoint, model, EndpointContext.getApikey(), isMock, false, affinityKey);
+        QuotaRouteDecision quotaRoute = tryFreezeQuota(request, model, channels, processData);
         BellaException lastRateLimitException = null;
         boolean concurrentIncremented = false;
 
@@ -177,16 +199,199 @@ public class ChatController {
                     lastRateLimitException = bellaException;
                     log.warn("当前渠道返回429，即将进行重试: endpoint={}, model={}, channelCode={}", endpoint, model, channel.getChannelCode());
                 } else {
+                    // 仅当上游尚未返回有效响应时主动释放冻结；响应后 safetyCheck 拦截交由 EndpointLogger 走 COMMIT
+                    if(!processData.isQuotaUpstreamSucceeded()) {
+                        cancelFreezeIfNeeded(processData, quotaRoute);
+                    }
                     throw bellaException;
                 }
             }
         }
 
+        cancelFreezeIfNeeded(processData, quotaRoute);
         if(lastRateLimitException != null) {
             throw lastRateLimitException;
         } else {
             throw new BellaException.RateLimitException("渠道当前负载过高，请稍后重试");
         }
+    }
+
+    /**
+     * 在进入候选渠道循环前，按最高有效计费单价一次性执行配额预冻结（RFC 3.1 / 4.1）。
+     * <p>
+     * 实现契约：
+     * <ol>
+     *     <li>前置跳过：mock 请求、channels 为空、配额依赖未注入、apikey/code/requestId 为空时直接返回 {@code null}；</li>
+     *     <li>通过 {@code quotaRouteResolver.resolve(apikey)} 获取路由决策，若 {@code route.isOff()} 直接返回 {@code null}；</li>
+     *     <li>估算 {@code inputTokens = quotaEstimator.estimateInputTokens(request)} 与
+     *         {@code maxFrozenMicroCents = quotaEstimator.estimateMaxFrozenMicroCents(request, model, channels, inputTokens)}；
+     *         若 {@code maxFrozenMicroCents <= 0L} 直接返回 {@code null}；</li>
+     *     <li>构造 {@link QuotaFreezeRequest}：
+     *         {@code month = DateTimeUtils.getCurrentMonth()}；
+     *         {@code expireAtMs = System.currentTimeMillis() + (stream ? 35min : 5min)}（走 {@link #resolveFreezeExpireMs(boolean)}）；
+     *         {@code childQuotaMicroCents = toQuotaMicroCents(apikey.getMonthQuota())}；
+     *         {@code parentQuotaMicroCents = apikey.getParentInfo() != null ? toQuotaMicroCents(apikey.getParentInfo().getMonthQuota()) : 0L}；</li>
+     *     <li>按模式执行 {@code redisQuotaLedgerService.freeze(freezeRequest)}：
+     *         <ul>
+     *             <li>{@code SHADOW}：捕获全部 {@link RuntimeException} 仅打 WARN 绝不拦请求；拒绝仅打 WARN 不抛 429；
+     *                 若 {@code isFrozen()}（或 {@code isAlreadyExists() && "FROZEN".equals(existingStatus)}），
+     *                 写 {@code quotaFrozen=true / quotaMonth / quotaFreezeMode="SHADOW" / quotaEstimatedInputTokens}；</li>
+     *             <li>{@code ENFORCE}：若 {@code isRejected()}，调
+     *                 {@code EndpointContext.markPreChannelFailure(EndpointProcessData.FailureStage.ADMISSION)}
+     *                 并抛 {@code new BellaException.RateLimitException(buildFreezeRejectionMessage(result, apikey))}；
+     *                 若 {@code isFrozen()}（或 {@code isAlreadyExists() && "FROZEN".equals(existingStatus)}），
+     *                 写 {@code quotaFrozen=true / quotaMonth / quotaFreezeMode="ENFORCE" / quotaEstimatedInputTokens}；</li>
+     *         </ul>
+     *     </li>
+     *     <li>返回 {@code route} 供后续异常分支释放冻结使用。</li>
+     * </ol>
+     */
+    private QuotaRouteDecision tryFreezeQuota(CompletionRequest request, String model, List<ChannelDB> channels,
+            EndpointProcessData processData) {
+        if(processData == null || processData.isMock()
+                || request == null || CollectionUtils.isEmpty(channels)
+                || quotaRouteResolver == null || quotaEstimator == null || redisQuotaLedgerService == null) {
+            return null;
+        }
+        ApikeyInfo apikey = EndpointContext.getApikeyIgnoreNull();
+        if(apikey == null || StringUtils.isBlank(apikey.getCode()) || StringUtils.isBlank(processData.getRequestId())) {
+            return null;
+        }
+
+        QuotaRouteDecision route = quotaRouteResolver.resolve(apikey);
+        if(route == null || route.isOff()) {
+            return null;
+        }
+
+        int inputTokens = quotaEstimator.estimateInputTokens(request);
+        long maxFrozenMicroCents = quotaEstimator.estimateMaxFrozenMicroCents(request, model, channels, inputTokens);
+        if(maxFrozenMicroCents <= 0L) {
+            return null;
+        }
+
+        String month = DateTimeUtils.getCurrentMonth();
+        long expireAtMs = System.currentTimeMillis() + resolveFreezeExpireMs(request.isStream());
+        long childQuotaMicroCents = toQuotaMicroCents(apikey.getMonthQuota());
+        long parentQuotaMicroCents = apikey.getParentInfo() != null
+                ? toQuotaMicroCents(apikey.getParentInfo().getMonthQuota())
+                : 0L;
+
+        QuotaFreezeRequest freezeRequest = QuotaFreezeRequest.builder()
+                .route(route)
+                .requestId(processData.getRequestId())
+                .month(month)
+                .frozenMicroCents(maxFrozenMicroCents)
+                .childQuotaMicroCents(childQuotaMicroCents)
+                .parentQuotaMicroCents(parentQuotaMicroCents)
+                .expireAtMs(expireAtMs)
+                .build();
+
+        if(route.isShadow()) {
+            try {
+                QuotaFreezeResult result = redisQuotaLedgerService.freeze(freezeRequest);
+                if(result != null) {
+                    if(result.isFrozen()
+                            || (result.isAlreadyExists() && "FROZEN".equals(result.getExistingStatus()))) {
+                        markQuotaFrozen(processData, month, route.getMode().name(), inputTokens);
+                    } else if(result.isRejected()) {
+                        log.warn("[QUOTA-SHADOW] freeze would reject: requestId={}, akCode={}, status={}, usedMicroCents={}, frozenMicroCents={}",
+                                processData.getRequestId(), route.getAkCode(), result.getStatus(),
+                                result.getCurrentUsedMicroCents(), result.getCurrentFrozenMicroCents());
+                    } else if(result.isAlreadyExists()) {
+                        log.warn("[QUOTA-SHADOW] freeze skipped due to existing request state: requestId={}, existingStatus={}",
+                                processData.getRequestId(), result.getExistingStatus());
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.warn("[QUOTA-SHADOW] freeze failed and ignored: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode(), e);
+            }
+            return route;
+        }
+
+        QuotaFreezeResult result = redisQuotaLedgerService.freeze(freezeRequest);
+        if(result != null) {
+            if(result.isRejected()) {
+                EndpointContext.markPreChannelFailure(EndpointProcessData.FailureStage.ADMISSION);
+                throw new BellaException.RateLimitException(buildFreezeRejectionMessage(result, apikey));
+            }
+            if(result.isFrozen()
+                    || (result.isAlreadyExists() && "FROZEN".equals(result.getExistingStatus()))) {
+                markQuotaFrozen(processData, month, route.getMode().name(), inputTokens);
+            } else if(result.isAlreadyExists()) {
+                log.warn("Quota freeze already exists in non-FROZEN state: requestId={}, akCode={}, existingStatus={}",
+                        processData.getRequestId(), route.getAkCode(), result.getExistingStatus());
+            }
+        }
+        return route;
+    }
+
+    private static void markQuotaFrozen(EndpointProcessData processData, String month, String freezeMode, int estimatedInputTokens) {
+        processData.setQuotaFrozen(true);
+        processData.setQuotaMonth(month);
+        processData.setQuotaFreezeMode(freezeMode);
+        processData.setQuotaEstimatedInputTokens(estimatedInputTokens);
+    }
+
+    /**
+     * 在安全审核前拦截或全渠道失败退出循环时，主动释放本次请求的冻结额度（RFC 3.1 / 3.2）。
+     * <p>
+     * 实现契约：
+     * <ol>
+     *     <li>若 {@code !processData.isQuotaFrozen() || processData.isQuotaCancelled() || route == null || redisQuotaLedgerService == null} 直接返回；</li>
+     *     <li>构造 {@link QuotaCancelRequest}（{@code month = StringUtils.defaultIfBlank(processData.getQuotaMonth(), DateTimeUtils.getCurrentMonth())}，
+     *         {@code zombie = false}，{@code nowMs = System.currentTimeMillis()}）；</li>
+     *     <li>在 {@code try/catch} 内调用 {@code redisQuotaLedgerService.cancel(cancelRequest)}，成功后置 {@code processData.setQuotaCancelled(true)}；
+     *         若取消调用自身抛异常，仅打 WARN（不覆盖原始业务异常，也不置 {@code quotaCancelled=true}，留给后续结算出口/Reaper 兜底）。</li>
+     * </ol>
+     */
+    private void cancelFreezeIfNeeded(EndpointProcessData processData, QuotaRouteDecision route) {
+        if(processData == null || !processData.isQuotaFrozen() || processData.isQuotaCancelled()
+                || route == null || redisQuotaLedgerService == null
+                || StringUtils.isBlank(processData.getRequestId())) {
+            return;
+        }
+        String month = StringUtils.defaultIfBlank(processData.getQuotaMonth(), DateTimeUtils.getCurrentMonth());
+        QuotaCancelRequest cancelRequest = QuotaCancelRequest.builder()
+                .route(route)
+                .requestId(processData.getRequestId())
+                .month(month)
+                .zombie(false)
+                .nowMs(System.currentTimeMillis())
+                .build();
+        try {
+            redisQuotaLedgerService.cancel(cancelRequest);
+            processData.setQuotaCancelled(true);
+        } catch (RuntimeException e) {
+            log.warn("Failed to cancel quota freeze on failure exit: requestId={}, akCode={}, mode={}",
+                    processData.getRequestId(), route.getAkCode(), route.getMode(), e);
+        }
+    }
+
+    private long resolveFreezeExpireMs(boolean stream) {
+        if(quotaBillingProperties != null) {
+            return stream
+                    ? quotaBillingProperties.getEffectiveStreamFreezeExpireMs()
+                    : quotaBillingProperties.getEffectiveNonStreamFreezeExpireMs();
+        }
+        return stream ? 35L * 60 * 1000 : 5L * 60 * 1000;
+    }
+
+    private static long toQuotaMicroCents(BigDecimal monthQuotaYuan) {
+        if(monthQuotaYuan == null || monthQuotaYuan.signum() <= 0) {
+            return 0L;
+        }
+        return QuotaAmountConverter.yuanToMicroCentsForQuota(monthQuotaYuan);
+    }
+
+    private static String buildFreezeRejectionMessage(QuotaFreezeResult result, ApikeyInfo apikey) {
+        BigDecimal usedAndFrozenYuan = QuotaAmountConverter
+                .microCentsToCents(result.getCurrentUsedMicroCents() + result.getCurrentFrozenMicroCents())
+                .movePointLeft(2);
+        if(result.getStatus() == QuotaFreezeResult.Status.REJECT_PARENT_QUOTA && apikey.getParentInfo() != null) {
+            return "主ak的总额度已达上限, limit:" + apikey.getParentInfo().getMonthQuota() + ", cost:" + usedAndFrozenYuan;
+        }
+        return "已达每月额度上限, limit:" + apikey.getMonthQuota() + ", cost:" + usedAndFrozenYuan;
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -215,8 +420,14 @@ public class ChatController {
         }
 
         CompletionResponse response = adaptor.completion(currentRequest, ctx.url, property);
-        if(response.getError() != null && Integer.valueOf(429).equals(response.getError().getHttpCode())) {
+        if(response != null && response.getError() != null && Integer.valueOf(429).equals(response.getError().getHttpCode())) {
             throw new BellaException.RateLimitException(response.getError().getMessage());
+        }
+        if(response != null && response.getError() == null) {
+            processData.setQuotaUpstreamSucceeded(true);
+            if(response.getUsage() != null) {
+                processData.setQuotaUpstreamUsage(response.getUsage());
+            }
         }
 
         chatSafetyCheckService.safetyCheck(SafetyCheckRequest.Chat.convertFrom(response, processData, EndpointContext.getApikey()), isMock);

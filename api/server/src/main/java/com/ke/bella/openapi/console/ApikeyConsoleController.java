@@ -9,6 +9,8 @@ import com.ke.bella.openapi.apikey.ApikeyBrief;
 import com.ke.bella.openapi.apikey.ApikeyOps;
 import com.ke.bella.openapi.apikey.ApikeyTransferLog;
 import com.ke.bella.openapi.apikey.TransferApikeyOwnerOp;
+import com.ke.bella.openapi.billing.quota.QuotaAmountConverter;
+import com.ke.bella.openapi.billing.quota.QuotaBalanceSnapshot;
 import com.ke.bella.openapi.db.repo.Page;
 import com.ke.bella.openapi.protocol.limiter.QpsLimiterManager;
 import com.ke.bella.openapi.protocol.limiter.QpsRankEntry;
@@ -130,12 +132,21 @@ public class ApikeyConsoleController {
     @GetMapping("/balance/{akCode}")
     public Map<String, Object> getApiKeyBalance(@PathVariable String akCode) {
         String currentMonth = DateTimeUtils.getCurrentMonth();
-        BigDecimal monthCost = apikeyService.loadCost(akCode, currentMonth).divide(BigDecimal.valueOf(100), RoundingMode.UP);
         ApikeyInfo apiKeyInfo = apikeyService.queryByCode(akCode, true);
+        String parentCode = apiKeyInfo != null ? StringUtils.defaultString(apiKeyInfo.getParentCode()) : "";
+        QuotaBalanceSnapshot realtimeSnapshot = apikeyService.loadRealtimeBalanceSnapshot(akCode, parentCode, currentMonth);
+        BigDecimal costCents = realtimeSnapshot != null
+                ? QuotaAmountConverter.microCentsToCents(realtimeSnapshot.getUsedMicroCents())
+                : apikeyService.loadConfirmedCost(akCode, parentCode, currentMonth);
+        BigDecimal monthCost = costCents.divide(BigDecimal.valueOf(100), RoundingMode.UP);
+        BigDecimal frozenYuan = realtimeSnapshot != null
+                ? QuotaAmountConverter.microCentsToCents(realtimeSnapshot.getFrozenMicroCents()).movePointLeft(2)
+                : BigDecimal.ZERO;
         Map<String, Object> result = new HashMap<>();
         result.put("akCode", akCode);
         result.put("month", currentMonth);
         result.put("cost", monthCost);
+        result.put("frozen", frozenYuan);
         result.put("quota", apiKeyInfo != null ? apiKeyInfo.getMonthQuota() : BigDecimal.ZERO);
         result.put("balance", apiKeyInfo != null ? apiKeyInfo.getMonthQuota().subtract(monthCost) : BigDecimal.ZERO);
         return result;

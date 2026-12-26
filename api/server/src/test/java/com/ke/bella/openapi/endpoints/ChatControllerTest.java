@@ -1,11 +1,17 @@
 package com.ke.bella.openapi.endpoints;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,11 +19,24 @@ import java.util.Map;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Mockito;
+import org.redisson.api.RedissonClient;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.ke.bella.openapi.EndpointContext;
+import com.ke.bella.openapi.EndpointProcessData;
 import com.ke.bella.openapi.apikey.ApikeyInfo;
+import com.ke.bella.openapi.billing.quota.QuotaBillingProperties;
+import com.ke.bella.openapi.billing.quota.QuotaCancelRequest;
+import com.ke.bella.openapi.billing.quota.QuotaCancelResult;
+import com.ke.bella.openapi.billing.quota.QuotaEstimator;
+import com.ke.bella.openapi.billing.quota.QuotaFreezeRequest;
+import com.ke.bella.openapi.billing.quota.QuotaFreezeResult;
+import com.ke.bella.openapi.billing.quota.QuotaLedgerException;
+import com.ke.bella.openapi.billing.quota.QuotaMode;
+import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
+import com.ke.bella.openapi.billing.quota.RedisQuotaLedgerService;
 import com.ke.bella.openapi.common.EntityConstants;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.protocol.AdaptorManager;
@@ -28,8 +47,10 @@ import com.ke.bella.openapi.protocol.completion.CompletionAdaptor;
 import com.ke.bella.openapi.protocol.completion.CompletionProperty;
 import com.ke.bella.openapi.protocol.completion.CompletionRequest;
 import com.ke.bella.openapi.protocol.completion.CompletionResponse;
+import com.ke.bella.openapi.protocol.completion.Message;
 import com.ke.bella.openapi.protocol.limiter.LimiterManager;
 import com.ke.bella.openapi.safety.ISafetyCheckService;
+import com.ke.bella.openapi.script.LuaScriptExecutor;
 import com.ke.bella.openapi.service.EndpointDataService;
 import com.ke.bella.openapi.tables.pojos.ChannelDB;
 import com.ke.bella.queue.QueueMode;
@@ -175,6 +196,305 @@ public class ChatControllerTest {
         assertEquals(null, router.cachedChannel);
     }
 
+    @Test
+    public void processCompletionRequest_offModeAndMockSkipQuotaFreeze() {
+        RecordingQuotaLedgerService ledger = wireQuota(QuotaMode.OFF);
+        ChannelDB ch = billableChannel("ch-paid", "url-success", "1.0", "2.0");
+        CompletionRequest request = textRequest(false, 200);
+        router.channels = Collections.singletonList(ch);
+
+        ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, request);
+        assertEquals(0, ledger.freezeRequests.size());
+        assertFalse(EndpointContext.getProcessData().isQuotaFrozen());
+
+        // ENFORCE 下 mock 请求也必须跳过 FREEZE（避免 EndpointLogger 忽略 mock 导致冻结泄漏）
+        wireQuota(QuotaMode.ENFORCE);
+        EndpointContext.getProcessData().setMock(true);
+        ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, request);
+        assertEquals(0, ledger.freezeRequests.size());
+        assertFalse(EndpointContext.getProcessData().isQuotaFrozen());
+    }
+
+    @Test
+    public void processCompletionRequest_enforceInsufficientQuotaThrows429WithoutCallingUpstream() {
+        RecordingQuotaLedgerService ledger = wireQuota(QuotaMode.ENFORCE);
+        ledger.nextFreezeResult = QuotaFreezeResult.builder()
+                .status(QuotaFreezeResult.Status.REJECT_CHILD_QUOTA)
+                .currentUsedMicroCents(99_000_000L)
+                .currentFrozenMicroCents(1_000_000L)
+                .build();
+        ChannelDB ch = billableChannel("ch-paid", "url-success", "1.0", "2.0");
+        router.channels = Collections.singletonList(ch);
+
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected 429 RateLimitException when ENFORCE freeze rejects");
+        } catch (BellaException.RateLimitException e) {
+            assertEquals(Integer.valueOf(429), e.getHttpCode());
+        }
+
+        assertEquals(1, ledger.freezeRequests.size());
+        assertEquals(0, ledger.cancelRequests.size());
+        assertEquals(0, adaptor.completionUrls.size());
+        assertFalse(EndpointContext.getProcessData().isQuotaFrozen());
+        assertEquals(EndpointProcessData.FailureStage.ADMISSION, EndpointContext.getProcessData().getFailureStage());
+        assertEquals(EndpointProcessData.CostExpectation.NOT_APPLICABLE, EndpointContext.getProcessData().getCostExpectation());
+    }
+
+    @Test
+    public void processCompletionRequest_shadowRejectOrInfraErrorNeverBlocksAndStreamUses35MinExpire() {
+        RecordingQuotaLedgerService ledger = wireQuota(QuotaMode.SHADOW);
+        ledger.nextFreezeResult = QuotaFreezeResult.builder()
+                .status(QuotaFreezeResult.Status.REJECT_CHILD_QUOTA)
+                .currentUsedMicroCents(100_000_000L)
+                .build();
+        ChannelDB ch = billableChannel("ch-paid", "url-success", "1.0", "2.0");
+        router.channels = Collections.singletonList(ch);
+
+        // SHADOW 额度不足绝不拦请求，也不标记 quotaFrozen
+        CompletionResponse resp = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+        assertNotNull(resp);
+        assertEquals(1, ledger.freezeRequests.size());
+        assertFalse(EndpointContext.getProcessData().isQuotaFrozen());
+
+        // SHADOW Redis 基础设施异常也绝不拦请求
+        EndpointContext.clearAll();
+        EndpointContext.setApikey(quotaApikey("ak-code", null, new BigDecimal("100"), null));
+        EndpointContext.getProcessData().setRequestId("req-shadow-err");
+        ledger.freezeException = new QuotaLedgerException("redis timeout");
+        CompletionResponse resp2 = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+        assertNotNull(resp2);
+        assertFalse(EndpointContext.getProcessData().isQuotaFrozen());
+
+        // SHADOW 流式冻结正常通过时，TTL 为 35 分钟、quotaFreezeMode="SHADOW"
+        EndpointContext.clearAll();
+        EndpointContext.setApikey(quotaApikey("ak-code", null, new BigDecimal("100"), null));
+        EndpointContext.getProcessData().setRequestId("req-shadow-stream");
+        ledger.freezeException = null;
+        ledger.nextFreezeResult = null;
+        long beforeMs = System.currentTimeMillis();
+        SseEmitter sse = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(true, 200));
+        assertNotNull(sse);
+        QuotaFreezeRequest lastReq = ledger.freezeRequests.get(ledger.freezeRequests.size() - 1);
+        long deltaMs = lastReq.getExpireAtMs() - beforeMs;
+        assertTrue("Stream expireAt should be ~35min, got deltaMs=" + deltaMs,
+                deltaMs >= 34L * 60 * 1000 && deltaMs <= 36L * 60 * 1000);
+        assertTrue(EndpointContext.getProcessData().isQuotaFrozen());
+        assertEquals("SHADOW", EndpointContext.getProcessData().getQuotaFreezeMode());
+    }
+
+    @Test
+    public void processCompletionRequest_enforceFreezeOnceAcross429Failover() {
+        RecordingQuotaLedgerService ledger = wireQuota(QuotaMode.ENFORCE);
+        ChannelDB expensive429 = billableChannel("ch-expensive-429", "url-429-http", "5.0", "10.0");
+        ChannelDB cheapOk = billableChannel("ch-cheap-ok", "url-success", "1.0", "2.0");
+        CompletionRequest request = textRequest(false, 200);
+        router.channels = Arrays.asList(expensive429, cheapOk);
+
+        QuotaEstimator verifier = new QuotaEstimator(new QuotaBillingProperties());
+        long expectedMaxFrozen = verifier.estimateMaxFrozenMicroCents(request, MODEL, Collections.singletonList(expensive429));
+        long cheapFrozen = verifier.estimateMaxFrozenMicroCents(request, MODEL, Collections.singletonList(cheapOk));
+        assertTrue(expectedMaxFrozen > cheapFrozen);
+
+        long beforeMs = System.currentTimeMillis();
+        CompletionResponse response = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, request);
+
+        assertNotNull(response);
+        assertEquals("url-success", response.getId());
+        assertEquals(Arrays.asList("url-429-http", "url-success"), adaptor.completionUrls);
+        assertEquals(1, ledger.freezeRequests.size());
+        assertEquals(0, ledger.cancelRequests.size());
+
+        QuotaFreezeRequest freezeReq = ledger.freezeRequests.get(0);
+        assertEquals(expectedMaxFrozen, freezeReq.getFrozenMicroCents());
+        long deltaMs = freezeReq.getExpireAtMs() - beforeMs;
+        assertTrue("Non-stream expireAt should be ~5min, got deltaMs=" + deltaMs,
+                deltaMs >= 4L * 60 * 1000 && deltaMs <= 6L * 60 * 1000);
+
+        EndpointProcessData processData = EndpointContext.getProcessData();
+        assertTrue(processData.isQuotaFrozen());
+        assertFalse(processData.isQuotaCancelled());
+        assertEquals("ENFORCE", processData.getQuotaFreezeMode());
+        assertNotNull(processData.getQuotaEstimatedInputTokens());
+        assertTrue(processData.getQuotaEstimatedInputTokens() > 0);
+        assertTrue(processData.isQuotaUpstreamSucceeded());
+        assertSame(response.getUsage(), processData.getQuotaUpstreamUsage());
+    }
+
+    @Test
+    public void processCompletionRequest_enforceAllChannels429AndPreSafetyBlockCancelOnce() {
+        // Case A: 全渠道均返回 429 耗尽 -> 抛 429，freeze=1 次，cancel=1 次，quotaCancelled=true
+        RecordingQuotaLedgerService ledgerA = wireQuota(QuotaMode.ENFORCE);
+        ChannelDB rateLimited1 = billableChannel("ch-429-1", "url-429-http", "2.0", "4.0");
+        ChannelDB rateLimited2 = billableChannel("ch-429-2", "url-429-http", "1.0", "2.0");
+        router.channels = Arrays.asList(rateLimited1, rateLimited2);
+
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected 429 BellaException when all channels are rate limited");
+        } catch (BellaException e) {
+            assertEquals(Integer.valueOf(429), e.getHttpCode());
+        }
+
+        assertEquals(1, ledgerA.freezeRequests.size());
+        assertEquals(1, ledgerA.cancelRequests.size());
+        assertFalse(ledgerA.cancelRequests.get(0).isZombie());
+        assertTrue(EndpointContext.getProcessData().isQuotaCancelled());
+        assertFalse(EndpointContext.getProcessData().isQuotaUpstreamSucceeded());
+
+        // Case B: 请求前 safetyCheck(request) 抛 SafetyCheckException -> 抛 400，freeze=1 次，cancel=1 次，quotaCancelled=true
+        EndpointContext.clearAll();
+        adaptor.completionUrls.clear();
+        RecordingQuotaLedgerService ledgerB = wireQuota(QuotaMode.ENFORCE);
+        ChannelDB syncSafetyChannel = billableChannel("ch-sync-safety", "url-success", "1.0", "2.0");
+        syncSafetyChannel.setChannelInfo("{\"safetyCheckMode\":\"sync\"}");
+        router.channels = Collections.singletonList(syncSafetyChannel);
+        ReflectionTestUtils.setField(controller, "safetyCheckService",
+                (ISafetyCheckService.IChatSafetyCheckService) (req, isMock) -> {
+                    if(req != null && req.isRequest()) {
+                        throw new BellaException.SafetyCheckException(Collections.singletonMap("msg", "input blocked"));
+                    }
+                    return null;
+                });
+
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected SafetyCheckException when pre-upstream safetyCheck blocks");
+        } catch (BellaException.SafetyCheckException e) {
+            assertEquals(Integer.valueOf(400), e.getHttpCode());
+        }
+
+        assertEquals(1, ledgerB.freezeRequests.size());
+        assertEquals(1, ledgerB.cancelRequests.size());
+        assertFalse(ledgerB.cancelRequests.get(0).isZombie());
+        assertEquals(0, adaptor.completionUrls.size());
+        assertTrue(EndpointContext.getProcessData().isQuotaCancelled());
+        assertFalse(EndpointContext.getProcessData().isQuotaUpstreamSucceeded());
+    }
+
+    @Test
+    public void processCompletionRequest_enforcePostResponseSafetyBlockDoesNotCancelAndPreservesUsage() {
+        RecordingQuotaLedgerService ledger = wireQuota(QuotaMode.ENFORCE);
+        ChannelDB syncSafetyChannel = billableChannel("ch-post-safety", "url-success", "1.0", "2.0");
+        syncSafetyChannel.setChannelInfo("{\"safetyCheckMode\":\"sync\"}");
+        router.channels = Collections.singletonList(syncSafetyChannel);
+        ReflectionTestUtils.setField(controller, "safetyCheckService",
+                (ISafetyCheckService.IChatSafetyCheckService) (req, isMock) -> {
+                    if(req != null && !req.isRequest()) {
+                        throw new BellaException.SafetyCheckException(Collections.singletonMap("msg", "output blocked"));
+                    }
+                    return null;
+                });
+
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected SafetyCheckException when post-response safetyCheck blocks");
+        } catch (BellaException.SafetyCheckException e) {
+            assertEquals(Integer.valueOf(400), e.getHttpCode());
+        }
+
+        assertEquals(1, ledger.freezeRequests.size());
+        assertEquals(0, ledger.cancelRequests.size());
+        assertEquals(Collections.singletonList("url-success"), adaptor.completionUrls);
+
+        EndpointProcessData processData = EndpointContext.getProcessData();
+        assertTrue(processData.isQuotaFrozen());
+        assertFalse(processData.isQuotaCancelled());
+        assertTrue(processData.isQuotaUpstreamSucceeded());
+        assertTrue(processData.getQuotaUpstreamUsage() instanceof CompletionResponse.TokenUsage);
+        CompletionResponse.TokenUsage usage = (CompletionResponse.TokenUsage) processData.getQuotaUpstreamUsage();
+        assertEquals(12, usage.getPrompt_tokens());
+        assertEquals(8, usage.getCompletion_tokens());
+        assertEquals(20, usage.getTotal_tokens());
+    }
+
+    private RecordingQuotaLedgerService wireQuota(QuotaMode mode) {
+        QuotaBillingProperties properties = new QuotaBillingProperties();
+        properties.setMode(mode);
+        properties.setGrayPercent(100);
+        properties.setShardCount(64);
+        QuotaRouteResolver resolver = new QuotaRouteResolver(properties);
+        QuotaEstimator estimator = new QuotaEstimator(properties);
+        RecordingQuotaLedgerService ledger = new RecordingQuotaLedgerService();
+
+        ReflectionTestUtils.setField(controller, "quotaRouteResolver", resolver);
+        ReflectionTestUtils.setField(controller, "quotaEstimator", estimator);
+        ReflectionTestUtils.setField(controller, "redisQuotaLedgerService", ledger);
+        ReflectionTestUtils.setField(controller, "quotaBillingProperties", properties);
+
+        EndpointContext.setApikey(quotaApikey("ak-code", null, new BigDecimal("100"), null));
+        EndpointContext.getProcessData().setRequestId("req-quota-test-1");
+        return ledger;
+    }
+
+    private ApikeyInfo quotaApikey(String code, String parentCode, BigDecimal monthQuota, BigDecimal parentQuota) {
+        ApikeyInfo parent = parentCode == null ? null : ApikeyInfo.builder()
+                .code(parentCode)
+                .monthQuota(parentQuota)
+                .build();
+        return ApikeyInfo.builder()
+                .apikey("ak")
+                .code(code)
+                .parentCode(parentCode)
+                .parentInfo(parent)
+                .monthQuota(monthQuota)
+                .safetyLevel((byte) 40)
+                .build();
+    }
+
+    private ChannelDB billableChannel(String channelCode, String url, String inputPrice, String outputPrice) {
+        ChannelDB ch = channel(channelCode, url);
+        ch.setBillingEnabled((byte) 1);
+        ch.setPriceInfo("{\"unit\":\"分/千token\",\"batchDiscount\":1.0,\"supplierDiscount\":1.0,\"tiers\":["
+                + "{\"inputRangePrice\":{\"minToken\":0,\"maxToken\":2147483647,"
+                + "\"input\":" + inputPrice + ",\"output\":" + outputPrice + "}}]}");
+        return ch;
+    }
+
+    private CompletionRequest textRequest(boolean stream, int maxTokens) {
+        return CompletionRequest.builder()
+                .model(MODEL)
+                .stream(stream)
+                .max_tokens(maxTokens)
+                .messages(Collections.singletonList(Message.builder().role("user").content("hello quota billing").build()))
+                .build();
+    }
+
+    private static class RecordingQuotaLedgerService extends RedisQuotaLedgerService {
+        private final List<QuotaFreezeRequest> freezeRequests = new ArrayList<>();
+        private final List<QuotaCancelRequest> cancelRequests = new ArrayList<>();
+        private QuotaFreezeResult nextFreezeResult;
+        private RuntimeException freezeException;
+
+        RecordingQuotaLedgerService() {
+            super(Mockito.mock(RedissonClient.class), Mockito.mock(LuaScriptExecutor.class), (ak, month) -> BigDecimal.ZERO);
+        }
+
+        @Override
+        public QuotaFreezeResult freeze(QuotaFreezeRequest request) {
+            freezeRequests.add(request);
+            if(freezeException != null) {
+                throw freezeException;
+            }
+            if(nextFreezeResult != null) {
+                return nextFreezeResult;
+            }
+            return QuotaFreezeResult.builder()
+                    .status(QuotaFreezeResult.Status.OK)
+                    .frozenMicroCents(request.getFrozenMicroCents())
+                    .build();
+        }
+
+        @Override
+        public QuotaCancelResult cancel(QuotaCancelRequest request) {
+            cancelRequests.add(request);
+            return QuotaCancelResult.builder()
+                    .status(QuotaCancelResult.Status.OK)
+                    .detail("CANCELLED")
+                    .build();
+        }
+    }
+
     private ChannelDB channel(String channelCode, String url) {
         ChannelDB channel = new ChannelDB();
         channel.setChannelCode(channelCode);
@@ -268,6 +588,12 @@ public class ChatControllerTest {
             }
             CompletionResponse response = new CompletionResponse();
             response.setId(url);
+            response.setChoices(Collections.singletonList(CompletionResponse.assistantMessageChoice(null, "mock answer")));
+            response.setUsage(CompletionResponse.TokenUsage.builder()
+                    .prompt_tokens(12)
+                    .completion_tokens(8)
+                    .total_tokens(20)
+                    .build());
             return response;
         }
 

@@ -36,7 +36,7 @@ jobs:
         run: |
           mvn -f api/pom.xml test -pl server -am -B \
             -DfailIfNoTests=false \
-            -Dtest="com/ke/bella/openapi/billing/quota/**/*Test,LuaScriptExecutorTest,CostLogHandlerTest,ChatControllerTest,CompletionPriceInfoMatchTest"
+            -Dtest="com/ke/bella/openapi/billing/quota/**/*Test,LuaScriptExecutorTest,CostLogHandlerTest,ChatControllerTest,CompletionPriceInfoMatchTest,StreamCompletionCallbackTest,EndpointLoggerTest,MonthQuotaInterceptorTest,ApikeyServiceQuotaTest"
 
       - name: Upload Surefire reports on failure
         if: failure()

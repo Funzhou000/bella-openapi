@@ -10,11 +10,14 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.redisson.api.RStream;
 import org.redisson.api.RedissonClient;
+import org.redisson.api.StreamGroup;
 import org.redisson.api.StreamMessageId;
 import org.redisson.api.stream.StreamReadGroupArgs;
 import org.redisson.client.RedisBusyException;
@@ -53,6 +56,7 @@ public class QuotaCommitStreamConsumer {
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
     private final String consumerName;
+    private final Set<String> initializedStreams = ConcurrentHashMap.newKeySet();
 
     @Autowired
     public QuotaCommitStreamConsumer(RedissonClient redissonClient,
@@ -90,15 +94,44 @@ public class QuotaCommitStreamConsumer {
      * <p>
      * 必须显式指定 {@link StreamMessageId#ALL}（{@code 0-0} + {@code MKSTREAM}），
      * 避免 Redisson {@code createGroup(group)} 默认使用 {@code NEWEST ($)} 漏掉建组前已入队的历史结算消息。
+     * <p>
+     * <b>Redisson 3.17.7 避坑</b>：{@code CommandDecoder} 会把 Redis 的 {@code BUSYGROUP} 按前缀 {@code BUSY}
+     * 误判为可重试的 {@link RedisBusyException}，触发 3 次 × 1.5s = 4.5s/分片的无意义阻塞重试！
+     * 因此对已存在的 Stream 先通过 1 次轻量 {@code XINFO GROUPS} 检查建组状态，避免在重启或稳态轮询时触发 {@code BUSYGROUP}。
      */
     public void ensureGroup(RStream<String, String> stream) {
+        String group = groupName();
+        if(hasGroup(stream, group)) {
+            return;
+        }
         try {
-            stream.createGroup(groupName(), StreamMessageId.ALL);
+            stream.createGroup(group, StreamMessageId.ALL);
         } catch (RedisBusyException e) {
-            // 消费组已存在，幂等忽略
+            // 并发建组冲突，幂等忽略
         } catch (RedisException e) {
             if(e.getMessage() != null && e.getMessage().contains("BUSYGROUP")) {
                 return;
+            }
+            throw e;
+        }
+    }
+
+    private boolean hasGroup(RStream<String, String> stream, String group) {
+        try {
+            List<StreamGroup> groups = stream.listGroups();
+            if(groups == null || groups.isEmpty()) {
+                return false;
+            }
+            for(StreamGroup existing : groups) {
+                if(group.equals(existing.getName())) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (RedisException e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+            if(msg.contains("no such key")) {
+                return false;
             }
             throw e;
         }
@@ -111,11 +144,32 @@ public class QuotaCommitStreamConsumer {
 
     public QuotaCommitBatchResult consumeStreamOnce(String streamKey, String consumer, int batchSize) {
         RStream<String, String> stream = redissonClient.getStream(streamKey, StringCodec.INSTANCE);
-        ensureGroup(stream);
-        Map<StreamMessageId, Map<String, String>> rawEntries = stream.readGroup(
-                groupName(),
-                consumer,
-                StreamReadGroupArgs.neverDelivered().count(batchSize));
+        String cacheKey = streamKey + "|" + groupName();
+        if(!initializedStreams.contains(cacheKey)) {
+            ensureGroup(stream);
+            initializedStreams.add(cacheKey);
+        }
+        Map<StreamMessageId, Map<String, String>> rawEntries;
+        try {
+            rawEntries = stream.readGroup(
+                    groupName(),
+                    consumer,
+                    StreamReadGroupArgs.neverDelivered().count(batchSize));
+        } catch (RedisException e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+            if(msg.contains("nogroup") || msg.contains("no such key")) {
+                // Stream 或消费组在运行期被清理/重启重建时自动自愈
+                initializedStreams.remove(cacheKey);
+                ensureGroup(stream);
+                initializedStreams.add(cacheKey);
+                rawEntries = stream.readGroup(
+                        groupName(),
+                        consumer,
+                        StreamReadGroupArgs.neverDelivered().count(batchSize));
+            } else {
+                throw e;
+            }
+        }
         if(rawEntries == null || rawEntries.isEmpty()) {
             return QuotaCommitBatchResult.empty();
         }
@@ -269,7 +323,8 @@ public class QuotaCommitStreamConsumer {
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.stream.poll-interval-ms:200}")
     public void scheduledConsumeAllShards() {
-        if(properties.getMode() == QuotaMode.OFF || !properties.getStream().isConsumerEnabled()) {
+        // 遵循 RFC 7.4「只关入口、绝不停后台」：回滚切 mode=OFF 时仍须继续排空在途 Stream 小票
+        if(!properties.getStream().isConsumerEnabled()) {
             return;
         }
         int shardCount = properties.getEffectiveShardCount();

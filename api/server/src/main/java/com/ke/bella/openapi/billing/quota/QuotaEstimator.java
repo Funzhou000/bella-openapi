@@ -2,6 +2,7 @@ package com.ke.bella.openapi.billing.quota;
 
 import com.ke.bella.openapi.protocol.completion.CompletionPriceInfo;
 import com.ke.bella.openapi.protocol.completion.CompletionRequest;
+import com.ke.bella.openapi.protocol.completion.CompletionResponse;
 import com.ke.bella.openapi.protocol.completion.Message;
 import com.ke.bella.openapi.tables.pojos.ChannelDB;
 import com.ke.bella.openapi.utils.JacksonUtils;
@@ -134,7 +135,17 @@ public class QuotaEstimator {
         if(request == null || CollectionUtils.isEmpty(channels)) {
             return 0L;
         }
-        int inputTokens = estimateInputTokens(request);
+        return estimateMaxFrozenMicroCents(request, model, channels, estimateInputTokens(request));
+    }
+
+    /**
+     * 使用已预计算的输入 Token 估算候选渠道最高预冻结金额（单位：微厘，CEILING），避免热路径重复扫描消息体。
+     */
+    public long estimateMaxFrozenMicroCents(CompletionRequest request, String model, List<ChannelDB> channels, int precomputedInputTokens) {
+        if(request == null || CollectionUtils.isEmpty(channels)) {
+            return 0L;
+        }
+        int inputTokens = Math.max(0, precomputedInputTokens);
         int maxOutputTokens = resolveMaxOutputTokens(request, model);
         long maxFrozenMicroCents = 0L;
 
@@ -158,6 +169,71 @@ public class QuotaEstimator {
             }
         }
         return maxFrozenMicroCents;
+    }
+
+    /**
+     * 判断流式/非流式 choices 中是否已包含向客户端下发的有效模型输出（content / reasoning_content / tool_calls / function_call）。
+     */
+    public boolean hasDeliveredOutput(List<CompletionResponse.Choice> choices) {
+        if(CollectionUtils.isEmpty(choices)) {
+            return false;
+        }
+        for (CompletionResponse.Choice choice : choices) {
+            if(choice == null || choice.getMessage() == null) {
+                continue;
+            }
+            Message message = choice.getMessage();
+            if(hasNonEmptyContent(message.getContent())
+                    || StringUtils.isNotEmpty(message.getReasoning_content())
+                    || CollectionUtils.isNotEmpty(message.getTool_calls())
+                    || message.getFunction_call() != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 基于 UTF-8 字节数轻量粗估已下发 choices 的输出 Token 数（用于 RFC 6.2 SSE 中途断流兜底计费）。
+     */
+    public int estimateOutputTokens(List<CompletionResponse.Choice> choices) {
+        if(CollectionUtils.isEmpty(choices)) {
+            return 0;
+        }
+        long utf8Bytes = 0L;
+        for (CompletionResponse.Choice choice : choices) {
+            if(choice == null || choice.getMessage() == null) {
+                continue;
+            }
+            Message message = choice.getMessage();
+            Object content = message.getContent();
+            if(content instanceof String) {
+                utf8Bytes += utf8Length((String) content);
+            } else if(content != null) {
+                utf8Bytes += JacksonUtils.toByte(content).length;
+            }
+            utf8Bytes += utf8Length(message.getReasoning_content());
+            if(CollectionUtils.isNotEmpty(message.getTool_calls())) {
+                utf8Bytes += JacksonUtils.toByte(message.getTool_calls()).length;
+            }
+            if(message.getFunction_call() != null) {
+                utf8Bytes += JacksonUtils.toByte(message.getFunction_call()).length;
+            }
+        }
+        return bytesToTokens(utf8Bytes);
+    }
+
+    private static boolean hasNonEmptyContent(Object content) {
+        if(content == null) {
+            return false;
+        }
+        if(content instanceof String) {
+            return StringUtils.isNotEmpty((String) content);
+        }
+        if(content instanceof Collection<?>) {
+            return !((Collection<?>) content).isEmpty();
+        }
+        return true;
     }
 
     /**

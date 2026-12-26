@@ -51,6 +51,7 @@ public class RedisQuotaLedgerService {
 
     private static final String FIELD_USED = "used";
     private static final String FIELD_FROZEN = "frozen";
+    private static final int MAX_STREAM_META_LEN = 64;
 
     private final RedissonClient redissonClient;
     private final LuaScriptExecutor luaScriptExecutor;
@@ -166,7 +167,10 @@ public class RedisQuotaLedgerService {
                 zsetMember,
                 request.getBillingSource(),
                 route.isShadow() ? "1" : "0",
-                REQUEST_TTL_SECONDS);
+                REQUEST_TTL_SECONDS,
+                normalizeStreamMeta(request.getEndpoint()),
+                normalizeStreamMeta(request.getModel()),
+                normalizeStreamMeta(request.getChannelCode()));
 
         List<Object> reply = executeWithInitRetry(route, month, () -> executeScript(SCRIPT_COMMIT, keys, args));
         String code = asString(reply.get(0));
@@ -270,7 +274,10 @@ public class RedisQuotaLedgerService {
                 request.getActualMicroCents(),
                 request.getBillingSource(),
                 route.isShadow() ? "1" : "0",
-                REQUEST_TTL_SECONDS);
+                REQUEST_TTL_SECONDS,
+                normalizeStreamMeta(request.getEndpoint()),
+                normalizeStreamMeta(request.getModel()),
+                normalizeStreamMeta(request.getChannelCode()));
 
         List<Object> reply = executeWithInitRetry(route, month, () -> executeScript(SCRIPT_DIRECT_COMMIT, keys, args));
         String code = asString(reply.get(0));
@@ -448,6 +455,14 @@ public class RedisQuotaLedgerService {
         } catch (NumberFormatException e) {
             throw new QuotaLedgerException("Expected numeric Lua reply element, got: " + value, e);
         }
+    }
+
+    private String normalizeStreamMeta(String value) {
+        if(StringUtils.isBlank(value)) {
+            return "";
+        }
+        String trimmed = value.trim();
+        return trimmed.length() <= MAX_STREAM_META_LEN ? trimmed : trimmed.substring(0, MAX_STREAM_META_LEN);
     }
 
     private long parseLongOrZero(String raw) {

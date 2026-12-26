@@ -16,6 +16,9 @@
 --   ARGV[6]: billingSource
 --   ARGV[7]: isShadow（'1' = 影子模式不写 Stream，'0' = 正式写入 Stream）
 --   ARGV[8]: reqTtlSeconds（凭证 TTL，默认 2h = 7200）
+--   ARGV[9]: endpoint（可选，默认空串 ''）
+--   ARGV[10]: model（可选，默认空串 ''）
+--   ARGV[11]: channelCode（可选，默认空串 ''）
 --
 -- 返回值 (MULTI):
 --   {'OK', 'IDEMPOTENT'}
@@ -38,6 +41,9 @@ local actualAmt = tonumber(actualAmtRaw)
 local billingSource = ARGV[6]
 local isShadow = ARGV[7]
 local reqTtlSeconds = tonumber(ARGV[8])
+local endpoint = ARGV[9] or ''
+local model = ARGV[10] or ''
+local channelCode = ARGV[11] or ''
 
 if not actualAmt or actualAmt < 0 then
     return redis.error_reply('ERR invalid actualAmt')
@@ -85,7 +91,10 @@ if isShadow ~= '1' then
         'frozenAmt', '0',
         'actualAmt', actualAmtRaw,
         'commitType', 'DIRECT_NO_FREEZE',
-        'billingSource', billingSource)
+        'billingSource', billingSource,
+        'endpoint', endpoint,
+        'model', model,
+        'channelCode', channelCode)
 end
 
 return {'OK', 'DIRECT_NO_FREEZE', actualAmt}

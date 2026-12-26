@@ -2,6 +2,7 @@ package com.ke.bella.openapi.billing.quota;
 
 import com.ke.bella.openapi.protocol.completion.CompletionPriceInfo;
 import com.ke.bella.openapi.protocol.completion.CompletionRequest;
+import com.ke.bella.openapi.protocol.completion.CompletionResponse;
 import com.ke.bella.openapi.protocol.completion.Message;
 import com.ke.bella.openapi.tables.pojos.ChannelDB;
 import com.ke.bella.openapi.utils.JacksonUtils;
@@ -15,6 +16,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -181,6 +183,43 @@ public class QuotaEstimatorTest {
 
         assertTrue("Expected positive frozen amount, got: " + actual, actual > 0L);
         assertEquals(expectedMicroCents, actual);
+        assertEquals(expectedMicroCents, estimator.estimateMaxFrozenMicroCents(
+                req, "gpt-4o",
+                Arrays.asList(cheapChannel, expensiveTiered, freeUltraExpensive, brokenChannel),
+                inputTokens));
+    }
+
+    @Test
+    public void testHasDeliveredOutputAndEstimateOutputTokens_TextReasoningAndToolCalls() {
+        assertFalse(estimator.hasDeliveredOutput(null));
+        assertFalse(estimator.hasDeliveredOutput(Collections.emptyList()));
+        assertEquals(0, estimator.estimateOutputTokens(Collections.emptyList()));
+
+        CompletionResponse.Choice emptyChoice = CompletionResponse.Choice.builder()
+                .index(0)
+                .message(Message.builder().role("assistant").content("").build())
+                .build();
+        assertFalse(estimator.hasDeliveredOutput(Collections.singletonList(emptyChoice)));
+        assertEquals(0, estimator.estimateOutputTokens(Collections.singletonList(emptyChoice)));
+
+        CompletionResponse.Choice textChoice = CompletionResponse.assistantMessageChoice(null, "Bella gateway streaming");
+        assertTrue(estimator.hasDeliveredOutput(Collections.singletonList(textChoice)));
+        // "Bella gateway streaming" = 23 UTF-8 bytes -> (23 + 1) / 2 = 12 tokens
+        assertEquals(12, estimator.estimateOutputTokens(Collections.singletonList(textChoice)));
+
+        CompletionResponse.Choice reasoningChoice = CompletionResponse.assistantMessageChoice("深度思考中", null);
+        assertTrue(estimator.hasDeliveredOutput(Collections.singletonList(reasoningChoice)));
+        // 5 个中文字符 = 15 UTF-8 bytes -> (15 + 1) / 2 = 8 tokens
+        assertEquals(8, estimator.estimateOutputTokens(Collections.singletonList(reasoningChoice)));
+
+        Message.ToolCall toolCall = Message.ToolCall.builder()
+                .id("call_1")
+                .type("function")
+                .function(Message.FunctionCall.builder().name("get_weather").arguments("{\"city\":\"Beijing\"}").build())
+                .build();
+        CompletionResponse.Choice toolChoice = CompletionResponse.toolcallChoice(null, Collections.singletonList(toolCall));
+        assertTrue(estimator.hasDeliveredOutput(Collections.singletonList(toolChoice)));
+        assertTrue(estimator.estimateOutputTokens(Collections.singletonList(toolChoice)) > 0);
     }
 
     private static String buildSimplePriceJson(String inputPrice, String outputPrice) {
