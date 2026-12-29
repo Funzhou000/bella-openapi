@@ -5,6 +5,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -86,6 +87,16 @@ public class QuotaBillingProperties {
      */
     private OutboxProperties outbox = new OutboxProperties();
 
+    /**
+     * 僵尸冻结 Reaper 后台回收配置（PR-5 默认关闭后台轮询）。
+     */
+    private ReaperProperties reaper = new ReaperProperties();
+
+    /**
+     * 三层对账后台任务与熔断阈值配置（PR-5 默认关闭后台轮询）。
+     */
+    private ReconcileProperties reconcile = new ReconcileProperties();
+
     public long getEffectiveNonStreamFreezeExpireMs() {
         return nonStreamFreezeExpireMs > 0L ? nonStreamFreezeExpireMs : DEFAULT_NON_STREAM_FREEZE_EXPIRE_MS;
     }
@@ -151,6 +162,49 @@ public class QuotaBillingProperties {
             int idx = Math.max(0, Math.min(retryCount - 1, schedule.size() - 1));
             Integer seconds = schedule.get(idx);
             return (seconds != null && seconds > 0) ? seconds : DEFAULT_BACKOFF_SECONDS.get(0);
+        }
+    }
+
+    @Data
+    public static class ReaperProperties {
+        private static final int DEFAULT_BATCH_SIZE = 200;
+        private static final int DEFAULT_LOCK_LEASE_SECONDS = 30;
+
+        private boolean enabled = false;
+        private long pollIntervalMs = 15_000L;
+        private int batchSize = DEFAULT_BATCH_SIZE;
+        private int lockLeaseSeconds = DEFAULT_LOCK_LEASE_SECONDS;
+        private boolean scanShadow = false;
+
+        public int getEffectiveBatchSize() {
+            return batchSize > 0 ? batchSize : DEFAULT_BATCH_SIZE;
+        }
+
+        public int getEffectiveLockLeaseSeconds() {
+            return lockLeaseSeconds > 0 ? lockLeaseSeconds : DEFAULT_LOCK_LEASE_SECONDS;
+        }
+    }
+
+    @Data
+    public static class ReconcileProperties {
+        private static final BigDecimal DEFAULT_MAX_AUTO_FIX_CENTS = new BigDecimal("1000.0000");
+        private static final BigDecimal DEFAULT_MAX_AUTO_FIX_RATIO = new BigDecimal("0.01");
+
+        private boolean enabled = false;
+        private long intervalMs = 3_600_000L;
+        private BigDecimal maxAutoFixCents = DEFAULT_MAX_AUTO_FIX_CENTS;
+        private BigDecimal maxAutoFixRatio = DEFAULT_MAX_AUTO_FIX_RATIO;
+
+        public BigDecimal getEffectiveMaxAutoFixCents() {
+            return (maxAutoFixCents != null && maxAutoFixCents.compareTo(BigDecimal.ZERO) >= 0)
+                    ? maxAutoFixCents
+                    : DEFAULT_MAX_AUTO_FIX_CENTS;
+        }
+
+        public BigDecimal getEffectiveMaxAutoFixRatio() {
+            return (maxAutoFixRatio != null && maxAutoFixRatio.compareTo(BigDecimal.ZERO) >= 0)
+                    ? maxAutoFixRatio
+                    : DEFAULT_MAX_AUTO_FIX_RATIO;
         }
     }
 }

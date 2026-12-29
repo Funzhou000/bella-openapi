@@ -48,6 +48,7 @@ public class RedisQuotaLedgerService {
     static final String SCRIPT_COMMIT = "/commit";
     static final String SCRIPT_CANCEL = "/cancel";
     static final String SCRIPT_DIRECT_COMMIT = "/direct_commit";
+    static final String SCRIPT_ADJUST_USED = "/adjust_used";
 
     private static final String FIELD_USED = "used";
     private static final String FIELD_FROZEN = "frozen";
@@ -232,10 +233,12 @@ public class RedisQuotaLedgerService {
         String code = asString(reply.get(0));
         switch (code) {
             case "OK":
+                boolean transitionedFromFrozen = reply.size() > 2;
                 return QuotaCancelResult.builder()
                         .status(QuotaCancelResult.Status.OK)
                         .detail(reply.size() > 1 ? asString(reply.get(1)) : "")
-                        .releasedFrozenMicroCents(reply.size() > 2 ? asLong(reply.get(2)) : 0L)
+                        .releasedFrozenMicroCents(transitionedFromFrozen ? asLong(reply.get(2)) : 0L)
+                        .transitionedFromFrozen(transitionedFromFrozen)
                         .build();
             case "NOT_EXPIRED":
                 return QuotaCancelResult.builder()
@@ -322,6 +325,74 @@ public class RedisQuotaLedgerService {
                 .usedMicroCents(used)
                 .frozenMicroCents(frozen)
                 .build();
+    }
+
+    /**
+     * 只读检查指定 AK 账本快照；Key 不存在时返回 {@code null}，绝不触发冷启动回源。
+     * 供在线对账扫描使用（1-RTT {@code HMGET used frozen}）。
+     */
+    public QuotaBalanceSnapshot readBalanceIfPresent(String hashTag, String month, String targetAkCode, boolean shadow) {
+        String balKey = QuotaRedisKeys.balanceKey(hashTag, month, targetAkCode, shadow);
+        Map<String, String> values;
+        try {
+            RMap<String, String> balMap = redissonClient.getMap(balKey, StringCodec.INSTANCE);
+            values = balMap.getAll(new HashSet<>(Arrays.asList(FIELD_USED, FIELD_FROZEN)));
+        } catch (RedisException e) {
+            throw new QuotaLedgerException("Failed to read balance hash: " + balKey, e);
+        }
+        if(values == null || (!values.containsKey(FIELD_USED) && !values.containsKey(FIELD_FROZEN))) {
+            return null;
+        }
+        long used = parseLongOrZero(values.get(FIELD_USED));
+        long frozen = parseLongOrZero(values.get(FIELD_FROZEN));
+        return QuotaBalanceSnapshot.builder()
+                .akCode(targetAkCode.trim())
+                .month(month.trim())
+                .usedMicroCents(used)
+                .frozenMicroCents(frozen)
+                .build();
+    }
+
+    /**
+     * 仅在账本 Key 已存在时通过 {@code adjust_used.lua} 按 {@code HINCRBY delta} 原子增量修正 {@code used}。
+     * 绝不隐式建 0 脏 Key，绝不使用 {@code HSET} 绝对值覆写。
+     */
+    public QuotaAdjustResult adjustUsedIfPresent(String hashTag, String month, String targetAkCode,
+            boolean shadow, long deltaMicroCents) {
+        if(deltaMicroCents < -QuotaAmountConverter.MAX_LUA_SAFE_MICRO_CENTS
+                || deltaMicroCents > QuotaAmountConverter.MAX_LUA_SAFE_MICRO_CENTS) {
+            throw new IllegalArgumentException(
+                    "deltaMicroCents must be in [" + (-QuotaAmountConverter.MAX_LUA_SAFE_MICRO_CENTS)
+                            + ", " + QuotaAmountConverter.MAX_LUA_SAFE_MICRO_CENTS + "], got: " + deltaMicroCents);
+        }
+        String balKey = QuotaRedisKeys.balanceKey(hashTag, month, targetAkCode, shadow);
+        List<Object> reply = executeScript(
+                SCRIPT_ADJUST_USED,
+                Collections.singletonList(balKey),
+                Collections.singletonList(deltaMicroCents));
+        String code = asString(reply.get(0));
+        switch (code) {
+            case "MISSING":
+                return QuotaAdjustResult.builder()
+                        .status(QuotaAdjustResult.Status.MISSING)
+                        .appliedDeltaMicroCents(0L)
+                        .newUsedMicroCents(0L)
+                        .build();
+            case "NOOP":
+                return QuotaAdjustResult.builder()
+                        .status(QuotaAdjustResult.Status.NOOP)
+                        .appliedDeltaMicroCents(0L)
+                        .newUsedMicroCents(reply.size() > 1 ? asLong(reply.get(1)) : 0L)
+                        .build();
+            case "ADJUSTED":
+                return QuotaAdjustResult.builder()
+                        .status(QuotaAdjustResult.Status.ADJUSTED)
+                        .appliedDeltaMicroCents(reply.size() > 1 ? asLong(reply.get(1)) : deltaMicroCents)
+                        .newUsedMicroCents(reply.size() > 2 ? asLong(reply.get(2)) : 0L)
+                        .build();
+            default:
+                throw new QuotaLedgerException("Unexpected adjust_used.lua reply: " + reply);
+        }
     }
 
     /**

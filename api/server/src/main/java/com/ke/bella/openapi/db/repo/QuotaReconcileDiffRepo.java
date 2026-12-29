@@ -3,6 +3,7 @@ package com.ke.bella.openapi.db.repo;
 import static com.ke.bella.openapi.Tables.QUOTA_RECONCILE_DIFF;
 
 import java.math.BigDecimal;
+import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
 import org.jooq.DSLContext;
@@ -92,6 +93,16 @@ public class QuotaReconcileDiffRepo implements BaseRepo {
         return db.selectFrom(QUOTA_RECONCILE_DIFF)
                 .where(QUOTA_RECONCILE_DIFF.DIFF_KEY.eq(diffKey.trim()))
                 .fetchOneInto(QuotaReconcileDiffDB.class);
+    }
+
+    public List<QuotaReconcileDiffDB> listByMonthAndType(String month, String diffType) {
+        String validMonth = requireNonBlankMaxLen(month, "month", MAX_LEN_MONTH);
+        String validDiffType = requireNonBlankMaxLen(diffType, "diffType", MAX_LEN_DIFF_TYPE);
+        return db.selectFrom(QUOTA_RECONCILE_DIFF)
+                .where(QUOTA_RECONCILE_DIFF.MONTH.eq(validMonth))
+                .and(QUOTA_RECONCILE_DIFF.DIFF_TYPE.eq(validDiffType))
+                .orderBy(QUOTA_RECONCILE_DIFF.ID.asc())
+                .fetchInto(QuotaReconcileDiffDB.class);
     }
 
     public static String truncateDetail(String detail) {

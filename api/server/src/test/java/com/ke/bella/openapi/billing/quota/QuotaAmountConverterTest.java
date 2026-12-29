@@ -91,6 +91,21 @@ public class QuotaAmountConverterTest {
         assertThrowsIllegalArgument(() -> QuotaAmountConverter.centsToMicroCentsForFreeze(ceilingOverflowCents));
     }
 
+    @Test
+    public void testSignedMicroCentsToCents_RangeAndBounds() {
+        long max = QuotaAmountConverter.MAX_LUA_SAFE_MICRO_CENTS;
+        assertEquals(new BigDecimal("0.0000"), QuotaAmountConverter.signedMicroCentsToCents(0L));
+        assertEquals(new BigDecimal("12.3456"), QuotaAmountConverter.signedMicroCentsToCents(123_456L));
+        assertEquals(new BigDecimal("-12.3456"), QuotaAmountConverter.signedMicroCentsToCents(-123_456L));
+        assertEquals(BigDecimal.valueOf(max, 4), QuotaAmountConverter.signedMicroCentsToCents(max));
+        assertEquals(BigDecimal.valueOf(-max, 4), QuotaAmountConverter.signedMicroCentsToCents(-max));
+
+        assertThrowsIllegalArgument(() -> QuotaAmountConverter.signedMicroCentsToCents(max + 1L));
+        assertThrowsIllegalArgument(() -> QuotaAmountConverter.signedMicroCentsToCents(-max - 1L));
+        assertThrowsIllegalArgument(() -> QuotaAmountConverter.signedMicroCentsToCents(Long.MIN_VALUE));
+        assertThrowsIllegalArgument(() -> QuotaAmountConverter.signedMicroCentsToCents(Long.MAX_VALUE));
+    }
+
     private static void assertThrowsIllegalArgument(Runnable action) {
         try {
             action.run();

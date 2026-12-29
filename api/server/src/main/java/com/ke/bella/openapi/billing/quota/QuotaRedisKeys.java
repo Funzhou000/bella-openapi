@@ -87,6 +87,32 @@ public final class QuotaRedisKeys {
         return validRequestId + MEMBER_SEPARATOR + validAk + MEMBER_SEPARATOR + normalizedParent + MEMBER_SEPARATOR + validMonth;
     }
 
+    /**
+     * 严格解析过期索引 ZSet Member：{@code requestId|akCode|parentAkCode|yyyy-MM}。
+     * <p>
+     * 使用 {@code split("\\|", -1)} 保留空段，确保独立 AK 的空 {@code parentAkCode} 与非法末尾空段均被精确识别。
+     */
+    public static QuotaFreezeZSetMember parseZSetMember(String rawMember) {
+        if(StringUtils.isBlank(rawMember)) {
+            throw new IllegalArgumentException("zset member must not be blank");
+        }
+        String[] parts = rawMember.split("\\|", -1);
+        if(parts.length != 4) {
+            throw new IllegalArgumentException("zset member must have 4 segments separated by '|', got: " + rawMember);
+        }
+        String requestId = requireValidSegment(parts[0], "requestId");
+        String akCode = requireValidSegment(parts[1], "akCode");
+        String parentAkCode = normalizeParentAk(akCode, parts[2]);
+        String month = requireValidMonth(parts[3]);
+        return QuotaFreezeZSetMember.builder()
+                .requestId(requestId)
+                .akCode(akCode)
+                .parentAkCode(parentAkCode)
+                .month(month)
+                .rawMember(rawMember)
+                .build();
+    }
+
     public static String childBalanceKey(QuotaRouteDecision route, String month) {
         requireRoute(route);
         String validAk = requireValidSegment(route.getAkCode(), "akCode");

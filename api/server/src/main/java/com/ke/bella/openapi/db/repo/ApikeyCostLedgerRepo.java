@@ -3,10 +3,15 @@ package com.ke.bella.openapi.db.repo;
 import static com.ke.bella.openapi.Tables.APIKEY_COST_LEDGER;
 
 import java.math.BigDecimal;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.jooq.DSLContext;
+import org.jooq.Field;
+import org.jooq.Record2;
+import org.jooq.Result;
 import org.jooq.impl.DSL;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -130,6 +135,46 @@ public class ApikeyCostLedgerRepo implements BaseRepo {
                 .and(APIKEY_COST_LEDGER.MONTH.eq(validMonth))
                 .fetchOne(0, BigDecimal.class);
         return sum == null ? BigDecimal.ZERO : sum;
+    }
+
+    /**
+     * 按账期聚合全部 AK（独立 AK、子 AK 以及作为父 AK 的汇总消费）的流水总额（单位：分）。
+     * <p>
+     * 复用 {@code idx_ak_month} 与 {@code idx_parent_month}，通过两条 {@code GROUP BY} 在 {@link TreeMap} 中合并，
+     * 与 {@link #sumActualAmountByAkAndMonth(String, String)} 语义严格等价且避免 N+1 查询。
+     */
+    public Map<String, BigDecimal> sumActualAmountByMonthGroupedByAk(String month) {
+        String validMonth = requireValidMonth(month);
+        Map<String, BigDecimal> totals = new TreeMap<>();
+        Field<BigDecimal> sumField = DSL.coalesce(DSL.sum(APIKEY_COST_LEDGER.ACTUAL_AMOUNT), BigDecimal.ZERO);
+
+        Result<Record2<String, BigDecimal>> directRows = db.select(APIKEY_COST_LEDGER.AK_CODE, sumField)
+                .from(APIKEY_COST_LEDGER)
+                .where(APIKEY_COST_LEDGER.MONTH.eq(validMonth))
+                .groupBy(APIKEY_COST_LEDGER.AK_CODE)
+                .fetch();
+        for(Record2<String, BigDecimal> row : directRows) {
+            String akCode = row.value1();
+            BigDecimal amount = row.value2() == null ? BigDecimal.ZERO : row.value2();
+            if(StringUtils.isNotBlank(akCode)) {
+                totals.merge(akCode.trim(), amount, BigDecimal::add);
+            }
+        }
+
+        Result<Record2<String, BigDecimal>> parentRows = db.select(APIKEY_COST_LEDGER.PARENT_AK_CODE, sumField)
+                .from(APIKEY_COST_LEDGER)
+                .where(APIKEY_COST_LEDGER.MONTH.eq(validMonth))
+                .and(APIKEY_COST_LEDGER.PARENT_AK_CODE.ne(""))
+                .groupBy(APIKEY_COST_LEDGER.PARENT_AK_CODE)
+                .fetch();
+        for(Record2<String, BigDecimal> row : parentRows) {
+            String parentAkCode = row.value1();
+            BigDecimal amount = row.value2() == null ? BigDecimal.ZERO : row.value2();
+            if(StringUtils.isNotBlank(parentAkCode)) {
+                totals.merge(parentAkCode.trim(), amount, BigDecimal::add);
+            }
+        }
+        return totals;
     }
 
     private static String requireNonBlankMaxLen(String value, String fieldName, int maxLen) {
