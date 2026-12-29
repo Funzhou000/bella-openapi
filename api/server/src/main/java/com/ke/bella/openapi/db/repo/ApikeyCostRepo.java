@@ -4,6 +4,7 @@ import static com.ke.bella.openapi.Tables.*;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import javax.annotation.Resource;
 
@@ -18,6 +19,8 @@ import org.apache.commons.lang3.StringUtils;
 
 @Component
 public class ApikeyCostRepo implements BaseRepo {
+    private static final Pattern MONTH_PATTERN = Pattern.compile("^\\d{4}-(0[1-9]|1[0-2])$");
+
     @Resource
     private DSLContext db;
 
@@ -102,6 +105,23 @@ public class ApikeyCostRepo implements BaseRepo {
     public List<ApikeyMonthCostDB> queryByAkCode(String akCode) {
         return db.selectFrom(APIKEY_MONTH_COST)
                 .where(APIKEY_MONTH_COST.AK_CODE.eq(akCode))
+                .fetchInto(ApikeyMonthCostDB.class);
+    }
+
+    /**
+     * 按账期月份查询月度汇总账本（走 {@code idx_month} 索引，按 {@code ak_code} 升序），供对账扫描使用。
+     */
+    public List<ApikeyMonthCostDB> listByMonth(String month) {
+        if(StringUtils.isBlank(month)) {
+            throw new IllegalArgumentException("month must not be blank");
+        }
+        String validMonth = month.trim();
+        if(!MONTH_PATTERN.matcher(validMonth).matches()) {
+            throw new IllegalArgumentException("month must match yyyy-MM, got: " + month);
+        }
+        return db.selectFrom(APIKEY_MONTH_COST)
+                .where(APIKEY_MONTH_COST.MONTH.eq(validMonth))
+                .orderBy(APIKEY_MONTH_COST.AK_CODE.asc())
                 .fetchInto(ApikeyMonthCostDB.class);
     }
 }

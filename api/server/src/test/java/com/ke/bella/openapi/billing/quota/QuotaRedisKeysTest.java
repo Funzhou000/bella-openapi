@@ -74,6 +74,37 @@ public class QuotaRedisKeysTest {
     }
 
     @Test
+    public void testParseZSetMember_ValidAndInvalid() {
+        QuotaFreezeZSetMember child = QuotaRedisKeys.parseZSetMember("req-1|child|parent|2026-12");
+        assertEquals("req-1", child.getRequestId());
+        assertEquals("child", child.getAkCode());
+        assertEquals("parent", child.getParentAkCode());
+        assertEquals("parent", child.getRootAkCode());
+        assertEquals("2026-12", child.getMonth());
+        assertEquals("req-1|child|parent|2026-12", child.getRawMember());
+        assertEquals(true, child.hasParent());
+
+        QuotaFreezeZSetMember solo = QuotaRedisKeys.parseZSetMember("req-2|solo||2027-01");
+        assertEquals("req-2", solo.getRequestId());
+        assertEquals("solo", solo.getAkCode());
+        assertEquals("", solo.getParentAkCode());
+        assertEquals("solo", solo.getRootAkCode());
+        assertEquals("2027-01", solo.getMonth());
+        assertEquals("req-2|solo||2027-01", solo.getRawMember());
+        assertEquals(false, solo.hasParent());
+
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember(null));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("   "));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1|child|parent"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1|child|parent|2026-12|extra"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("|child|parent|2026-12"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1||parent|2026-12"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1|child|parent|"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1|child|parent|2026-13"));
+        assertThrowsIllegalArgument(() -> QuotaRedisKeys.parseZSetMember("req-1|same|same|2026-12"));
+    }
+
+    @Test
     public void testInvalidInputsRejected() {
         // invalid months
         assertThrowsIllegalArgument(() -> QuotaRedisKeys.balanceKey("{q:0}", "202612", "ak", false));

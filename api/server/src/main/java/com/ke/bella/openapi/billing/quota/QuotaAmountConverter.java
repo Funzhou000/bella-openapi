@@ -80,6 +80,19 @@ public final class QuotaAmountConverter {
         return BigDecimal.valueOf(microCents, 4);
     }
 
+    /**
+     * 有符号 Redis 微厘差额 -> MySQL DECIMAL(16, 4)（单位：分），用于对账差额与负向纠偏。
+     * <p>
+     * 使用区间比较而非 {@code Math.abs(microCents)}，避免 {@link Long#MIN_VALUE} 溢出。
+     */
+    public static BigDecimal signedMicroCentsToCents(long microCents) {
+        if(microCents < -MAX_LUA_SAFE_MICRO_CENTS || microCents > MAX_LUA_SAFE_MICRO_CENTS) {
+            throw new IllegalArgumentException(
+                    "signed microCents must be in [" + (-MAX_LUA_SAFE_MICRO_CENTS) + ", " + MAX_LUA_SAFE_MICRO_CENTS + "], got: " + microCents);
+        }
+        return BigDecimal.valueOf(microCents, 4);
+    }
+
     private static long toMicroCents(BigDecimal amount, BigDecimal multiplier, RoundingMode roundingMode, String fieldName) {
         if(amount == null || amount.signum() < 0) {
             throw new IllegalArgumentException(fieldName + " must be non-null and non-negative, got: " + amount);
