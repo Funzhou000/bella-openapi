@@ -11,7 +11,6 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -58,7 +57,7 @@ public class LimiterManager {
 
         try {
             executor.execute("/rpm", ScriptType.limiter, keys, params);
-        } catch (IOException e) {
+        } catch (Exception e) {
             log.warn(e.getMessage(), e);
         }
     }
@@ -77,7 +76,7 @@ public class LimiterManager {
         params.add(System.currentTimeMillis() / 1000);
         try {
             executor.execute("/concurrent", ScriptType.limiter, keys, params);
-        } catch (IOException e) {
+        } catch (Exception e) {
             log.warn("Failed to increment concurrent count: {}", e.getMessage(), e);
         }
     }
@@ -90,7 +89,7 @@ public class LimiterManager {
         params.add(System.currentTimeMillis() / 1000);
         try {
             executor.execute("/concurrent", ScriptType.limiter, keys, params);
-        } catch (IOException e) {
+        } catch (Exception e) {
             log.warn("Failed to decrement concurrent count: {}", e.getMessage(), e);
         }
     }

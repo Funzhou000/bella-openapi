@@ -18,6 +18,7 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -79,9 +80,20 @@ public class MetricsManager {
     }
 
     public Set<String> getAllUnavailableChannels(List<String> channelCodes) {
-        Map<String, String> map = redisson.getBuckets().get(channelCodes.stream()
-                .map(c -> String.format(unavailable_mark_key, c)).toArray(String[]::new));
-        return map.keySet().stream().map(s -> s.split(":")[1]).collect(Collectors.toSet());
+        if(channelCodes == null || channelCodes.isEmpty()) {
+            return Collections.emptySet();
+        }
+        try {
+            Map<String, String> map = redisson.getBuckets().get(channelCodes.stream()
+                    .map(c -> String.format(unavailable_mark_key, c)).toArray(String[]::new));
+            if(map == null || map.isEmpty()) {
+                return Collections.emptySet();
+            }
+            return map.keySet().stream().map(s -> s.split(":")[1]).collect(Collectors.toSet());
+        } catch (Exception e) {
+            log.warn("Failed to query unavailable channels from Redis, degrading to empty set: {}", e.getMessage());
+            return Collections.emptySet();
+        }
     }
 
     public Map<String, Map<String, Object>> queryMetrics(String endpoint, Collection<String> channelCodes) throws IOException {

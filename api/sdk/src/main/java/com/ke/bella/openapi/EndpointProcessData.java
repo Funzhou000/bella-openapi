@@ -166,6 +166,10 @@ public class EndpointProcessData {
     private boolean quotaStreamDone;
     @JsonIgnore
     private boolean quotaStreamAborted;
+    /**
+     * 标记本次请求因 Redis 配额熔断触发 Fail-Open 降级放行（需序列化落盘供 T+1 扫日志幂等补账，严禁加 @JsonIgnore）。
+     */
+    private boolean quotaFallbackOpen;
 
     public void setApikeyInfo(ApikeyInfo ak) {
         this.setApikey(ak.getApikey());

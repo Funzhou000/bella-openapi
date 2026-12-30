@@ -149,6 +149,22 @@ public abstract class BellaException extends RuntimeException {
         }
     }
 
+    public static class ServiceUnavailableException extends BellaException {
+        public ServiceUnavailableException(String message) {
+            super(message);
+        }
+
+        @Override
+        public Integer getHttpCode() {
+            return HttpStatus.SERVICE_UNAVAILABLE.value();
+        }
+
+        @Override
+        public String getType() {
+            return HttpStatus.SERVICE_UNAVAILABLE.getReasonPhrase();
+        }
+    }
+
     public static class AuthorizationException extends BellaException {
         public AuthorizationException(String message) {
             super(message);
