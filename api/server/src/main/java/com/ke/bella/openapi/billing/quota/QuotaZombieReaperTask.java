@@ -36,13 +36,15 @@ public class QuotaZombieReaperTask {
     private final QuotaReconcileDiffRepo reconcileDiffRepo;
     private final QuotaBillingProperties properties;
     private final Clock clock;
+    private final QuotaMetricsRecorder metricsRecorder;
 
     @Autowired
     public QuotaZombieReaperTask(RedissonClient redissonClient,
             RedisQuotaLedgerService ledgerService,
             QuotaReconcileDiffRepo reconcileDiffRepo,
-            QuotaBillingProperties properties) {
-        this(redissonClient, ledgerService, reconcileDiffRepo, properties, Clock.systemDefaultZone());
+            QuotaBillingProperties properties,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
+        this(redissonClient, ledgerService, reconcileDiffRepo, properties, Clock.systemDefaultZone(), metricsRecorder);
     }
 
     public QuotaZombieReaperTask(RedissonClient redissonClient,
@@ -50,6 +52,15 @@ public class QuotaZombieReaperTask {
             QuotaReconcileDiffRepo reconcileDiffRepo,
             QuotaBillingProperties properties,
             Clock clock) {
+        this(redissonClient, ledgerService, reconcileDiffRepo, properties, clock, null);
+    }
+
+    public QuotaZombieReaperTask(RedissonClient redissonClient,
+            RedisQuotaLedgerService ledgerService,
+            QuotaReconcileDiffRepo reconcileDiffRepo,
+            QuotaBillingProperties properties,
+            Clock clock,
+            QuotaMetricsRecorder metricsRecorder) {
         if(redissonClient == null) {
             throw new IllegalArgumentException("redissonClient must not be null");
         }
@@ -70,6 +81,7 @@ public class QuotaZombieReaperTask {
         this.reconcileDiffRepo = reconcileDiffRepo;
         this.properties = properties;
         this.clock = clock;
+        this.metricsRecorder = metricsRecorder;
     }
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.reaper.poll-interval-ms:15000}")
@@ -211,6 +223,9 @@ public class QuotaZombieReaperTask {
                         reclaimed++;
                         totalReleasedMicroCents += result.getReleasedFrozenMicroCents();
                         if (!shadow) {
+                            if (metricsRecorder != null) {
+                                metricsRecorder.recordZombieReclaimed(shard);
+                            }
                             diffsRecorded += recordZombieDiff(member, shard, result.getReleasedFrozenMicroCents(), nowMs) ? 1 : 0;
                         }
                     } else {

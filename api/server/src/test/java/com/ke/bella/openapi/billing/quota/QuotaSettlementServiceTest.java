@@ -313,6 +313,28 @@ public class QuotaSettlementServiceTest {
                 anyByte(), anyString());
     }
 
+    @Test
+    public void settle_fallbackOpenUnfrozenSkipsDirectCommitAndSettlesLocally() {
+        properties.setMode(QuotaMode.ENFORCE);
+        properties.setGrayPercent(100);
+        EndpointProcessData data = baseChatProcessData("req-fallback-open-1", false);
+        data.setQuotaFallbackOpen(true);
+        CompletionResponse resp = successChatResponse(1000, 500);
+        data.setResponse(resp);
+        data.setUsage(resp.getUsage());
+        data.setQuotaUpstreamUsage(resp.getUsage());
+
+        settlementService.settle(data);
+
+        assertEquals(0, ledgerService.directCommitRequests.size());
+        assertEquals(0, ledgerService.commitRequests.size());
+        assertEquals(0, ledgerService.cancelRequests.size());
+        assertTrue(data.isQuotaSettled());
+        assertTrue(data.isQuotaFallbackOpen());
+        assertEquals(0, new BigDecimal("2.0").compareTo(data.getCost()));
+        assertNotNull(data.getCostDetails());
+    }
+
     private EndpointProcessData baseChatProcessData(String requestId, boolean frozen) {
         EndpointProcessData data = new EndpointProcessData();
         data.setInnerLog(true);

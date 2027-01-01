@@ -78,6 +78,7 @@ public class QuotaReconcileService {
     private final QuotaBillingProperties properties;
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
+    private final QuotaMetricsRecorder metricsRecorder;
 
     @Autowired
     public QuotaReconcileService(RedissonClient redissonClient,
@@ -88,11 +89,13 @@ public class QuotaReconcileService {
             QuotaReconcileDiffRepo reconcileDiffRepo,
             QuotaAkParentResolver akParentResolver,
             QuotaBillingProperties properties,
-            PlatformTransactionManager transactionManager) {
+            PlatformTransactionManager transactionManager,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
         this(redissonClient, ledgerService, ledgerRepo, apikeyCostRepo, outboxRepo,
                 reconcileDiffRepo, akParentResolver, properties,
                 new TransactionTemplate(transactionManager),
-                Clock.systemDefaultZone());
+                Clock.systemDefaultZone(),
+                metricsRecorder);
     }
 
     public QuotaReconcileService(RedissonClient redissonClient,
@@ -105,6 +108,21 @@ public class QuotaReconcileService {
             QuotaBillingProperties properties,
             TransactionTemplate transactionTemplate,
             Clock clock) {
+        this(redissonClient, ledgerService, ledgerRepo, apikeyCostRepo, outboxRepo,
+                reconcileDiffRepo, akParentResolver, properties, transactionTemplate, clock, null);
+    }
+
+    public QuotaReconcileService(RedissonClient redissonClient,
+            RedisQuotaLedgerService ledgerService,
+            ApikeyCostLedgerRepo ledgerRepo,
+            ApikeyCostRepo apikeyCostRepo,
+            BillingOutboxRepo outboxRepo,
+            QuotaReconcileDiffRepo reconcileDiffRepo,
+            QuotaAkParentResolver akParentResolver,
+            QuotaBillingProperties properties,
+            TransactionTemplate transactionTemplate,
+            Clock clock,
+            QuotaMetricsRecorder metricsRecorder) {
         if(redissonClient == null) {
             throw new IllegalArgumentException("redissonClient must not be null");
         }
@@ -145,6 +163,7 @@ public class QuotaReconcileService {
         this.properties = properties;
         this.transactionTemplate = transactionTemplate;
         this.clock = clock;
+        this.metricsRecorder = metricsRecorder;
     }
 
     @Scheduled(fixedDelayString = "${bella.quota.billing.reconcile.interval-ms:3600000}")
@@ -197,6 +216,7 @@ public class QuotaReconcileService {
         }
         RStream<String, String> stream = redissonClient.getStream(streamKey, StringCodec.INSTANCE);
         if(!stream.isExists()) {
+            recordStreamPendingMetric(streamKey, 0L);
             return StreamDrainStatus.drainedEmpty();
         }
 
@@ -209,11 +229,13 @@ public class QuotaReconcileService {
         } catch (RedisException e) {
             String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
             if(msg.contains("no such key")) {
+                recordStreamPendingMetric(streamKey, 0L);
                 return StreamDrainStatus.drainedEmpty();
             }
             throw e;
         }
         if(info == null) {
+            recordStreamPendingMetric(streamKey, 0L);
             return StreamDrainStatus.drainedEmpty();
         }
 
@@ -231,6 +253,7 @@ public class QuotaReconcileService {
         int length = info.getLength();
         StreamMessageId lastGen = info.getLastGeneratedId();
         if(targetGroup == null) {
+            recordStreamPendingMetric(streamKey, 0L);
             // 消费组尚未创建但 Stream 已有消息时，绝不能误判为已排空
             if(length == 0) {
                 return StreamDrainStatus.drainedEmpty();
@@ -239,6 +262,7 @@ public class QuotaReconcileService {
         }
 
         int pending = targetGroup.getPending();
+        recordStreamPendingMetric(streamKey, pending);
         StreamMessageId lastDel = targetGroup.getLastDeliveredId();
         if(pending > 0) {
             return StreamDrainStatus.inFlight(pending, length, lastGen, lastDel, "pending_not_zero");
@@ -292,6 +316,7 @@ public class QuotaReconcileService {
         Set<String> allAks = new TreeSet<>(ledgerSums.keySet());
         allAks.addAll(summaryMap.keySet());
         if(allAks.isEmpty()) {
+            recordInternalDiffMetric(validMonth, 0L);
             return InternalReconcileResult.empty(validMonth);
         }
 
@@ -348,6 +373,7 @@ public class QuotaReconcileService {
                     .build());
         }
 
+        recordInternalDiffMetric(validMonth, diffAks);
         return InternalReconcileResult.builder()
                 .month(validMonth)
                 .checkedAks(allAks.size())
@@ -356,6 +382,18 @@ public class QuotaReconcileService {
                 .diffsRecorded(diffsRecorded)
                 .diffs(diffs)
                 .build();
+    }
+
+    private void recordInternalDiffMetric(String month, long diffAks) {
+        if(metricsRecorder != null) {
+            metricsRecorder.recordReconcileInternalDiff(month, diffAks);
+        }
+    }
+
+    private void recordStreamPendingMetric(String streamKey, long pending) {
+        if(metricsRecorder != null) {
+            metricsRecorder.recordStreamPendingForKey(streamKey, pending);
+        }
     }
 
     /**

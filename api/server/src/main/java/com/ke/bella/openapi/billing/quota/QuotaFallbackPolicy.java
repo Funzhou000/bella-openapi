@@ -34,13 +34,25 @@ public class QuotaFallbackPolicy {
 
     private final QuotaBillingProperties properties;
     private final Cache<String, RateLimiter> localLimiters;
+    private final QuotaMetricsRecorder metricsRecorder;
+
+    public QuotaFallbackPolicy(QuotaBillingProperties properties) {
+        this(properties, buildLimiterCache(properties), null);
+    }
 
     @Autowired
-    public QuotaFallbackPolicy(QuotaBillingProperties properties) {
-        this(properties, buildLimiterCache(properties));
+    public QuotaFallbackPolicy(QuotaBillingProperties properties,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
+        this(properties, buildLimiterCache(properties), metricsRecorder);
     }
 
     QuotaFallbackPolicy(QuotaBillingProperties properties, Cache<String, RateLimiter> localLimiters) {
+        this(properties, localLimiters, null);
+    }
+
+    QuotaFallbackPolicy(QuotaBillingProperties properties,
+            Cache<String, RateLimiter> localLimiters,
+            QuotaMetricsRecorder metricsRecorder) {
         if(properties == null) {
             throw new IllegalArgumentException("properties must not be null");
         }
@@ -49,6 +61,7 @@ public class QuotaFallbackPolicy {
         }
         this.properties = properties;
         this.localLimiters = localLimiters;
+        this.metricsRecorder = metricsRecorder;
     }
 
     /**
@@ -74,43 +87,40 @@ public class QuotaFallbackPolicy {
      * </ol>
      */
     public boolean isFailOpenEligible(ApikeyInfo apikey) {
-		if (apikey==null){
-			return  false;
-		}
+        if(apikey == null) {
+            return false;
+        }
 
-		String ownerType = StringUtils.trimToNull(apikey.getOwnerType());
-		if(ownerType==null&&apikey.getParentInfo()!=null){
-			ownerType = StringUtils.trimToNull(apikey.getParentInfo().getOwnerType());
-		}
-		if (!EntityConstants.ORG.equalsIgnoreCase(ownerType) && !EntityConstants.SYSTEM.equalsIgnoreCase(ownerType)) {
-			return false;
-		}
-		// 3. 解析父子有效月额度（> 0 才算有效；双正取 min，单正取该值，皆空返 false）
-		BigDecimal childQuota = positiveOrNull(apikey.getMonthQuota());
-		BigDecimal parentQuota = apikey.getParentInfo() != null
-			? positiveOrNull(apikey.getParentInfo().getMonthQuota())
-			: null;
-		BigDecimal effectiveQuota;
-		// TODO: 4 选 1 赋值 effectiveQuota（都为 null 时直接 return false）
-		if (childQuota != null && parentQuota != null) {
-			effectiveQuota = childQuota.min(parentQuota);
-		} else if (childQuota != null) {
-			effectiveQuota = childQuota;
-		} else if (parentQuota != null) {
-			effectiveQuota = parentQuota;
-		} else  {
-			return false;
-		}
-		// 4. 严格大于低额阈值（注意用 compareTo，不要用 equals）
-		BigDecimal threshold = properties.getCircuitBreaker().getEffectiveFailClosedQuotaThresholdYuan();
+        String ownerType = StringUtils.trimToNull(apikey.getOwnerType());
+        if(ownerType == null && apikey.getParentInfo() != null) {
+            ownerType = StringUtils.trimToNull(apikey.getParentInfo().getOwnerType());
+        }
+        if(!EntityConstants.ORG.equalsIgnoreCase(ownerType) && !EntityConstants.SYSTEM.equalsIgnoreCase(ownerType)) {
+            return false;
+        }
 
-		return effectiveQuota.compareTo(threshold) > 0;
+        BigDecimal childQuota = positiveOrNull(apikey.getMonthQuota());
+        BigDecimal parentQuota = apikey.getParentInfo() != null
+                ? positiveOrNull(apikey.getParentInfo().getMonthQuota())
+                : null;
+        BigDecimal effectiveQuota;
+        if(childQuota != null && parentQuota != null) {
+            effectiveQuota = childQuota.min(parentQuota);
+        } else if(childQuota != null) {
+            effectiveQuota = childQuota;
+        } else if(parentQuota != null) {
+            effectiveQuota = parentQuota;
+        } else {
+            return false;
+        }
 
+        BigDecimal threshold = properties.getCircuitBreaker().getEffectiveFailClosedQuotaThresholdYuan();
+        return effectiveQuota.compareTo(threshold) > 0;
+    }
 
-	}
-	private static BigDecimal positiveOrNull(BigDecimal quota) {
-		return (quota != null && quota.compareTo(BigDecimal.ZERO) > 0) ? quota : null;
-	}
+    private static BigDecimal positiveOrNull(BigDecimal quota) {
+        return (quota != null && quota.compareTo(BigDecimal.ZERO) > 0) ? quota : null;
+    }
 
     /**
      * 在熔断器 {@code OPEN} 或 Redis 基础设施异常时，给出本次请求的分级降级决策。
@@ -133,8 +143,37 @@ public class QuotaFallbackPolicy {
      * </ol>
      */
     public QuotaFallbackAction evaluate(ApikeyInfo apikey, EndpointProcessData processData) {
-        // TODO(Funzhou): 实现同请求短路、资格判定及非阻塞 Caffeine + Guava RateLimiter 限流
-        throw new UnsupportedOperationException("TODO(Funzhou): implement evaluate(ApikeyInfo, EndpointProcessData)");
+        if(processData != null && processData.isQuotaFallbackOpen()) {
+            return QuotaFallbackAction.FAIL_OPEN_ALLOWED;
+        }
+
+        if(!isFailOpenEligible(apikey) || StringUtils.isBlank(apikey.getCode())) {
+            recordFallbackMetric(QuotaMetricsRecorder.RESULT_FALLBACK_CLOSED);
+            return QuotaFallbackAction.FAIL_CLOSED;
+        }
+
+        String akCode = apikey.getCode().trim();
+        RateLimiter limiter = getOrCreateLimiter(akCode);
+        if(limiter.tryAcquire()) {
+            if(processData != null) {
+                processData.setQuotaFallbackOpen(true);
+            }
+            recordFallbackMetric(QuotaMetricsRecorder.RESULT_FALLBACK_OPEN);
+            log.warn("[QUOTA-FALLBACK] Fail-Open allowed: akCode={}, requestId={}, localQps={}",
+                    akCode, processData != null ? processData.getRequestId() : "", limiter.getRate());
+            return QuotaFallbackAction.FAIL_OPEN_ALLOWED;
+        }
+
+        recordFallbackMetric(QuotaMetricsRecorder.RESULT_FALLBACK_OPEN);
+        log.warn("[QUOTA-FALLBACK] Fail-Open local rate limit exceeded: akCode={}, requestId={}, localQps={}",
+                akCode, processData != null ? processData.getRequestId() : "", limiter.getRate());
+        return QuotaFallbackAction.FAIL_OPEN_RATE_LIMITED;
+    }
+
+    private void recordFallbackMetric(String result) {
+        if(metricsRecorder != null) {
+            metricsRecorder.recordFreezeResult(result);
+        }
     }
 
     /**

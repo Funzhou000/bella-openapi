@@ -2,6 +2,12 @@ package com.ke.bella.openapi.protocol.tts.realtime;
 
 import com.ke.bella.openapi.EndpointContext;
 import com.ke.bella.openapi.apikey.ApikeyInfo;
+import com.ke.bella.openapi.billing.quota.QuotaCircuitBreaker;
+import com.ke.bella.openapi.billing.quota.QuotaFallbackPolicy;
+import com.ke.bella.openapi.billing.quota.QuotaLedgerException;
+import com.ke.bella.openapi.billing.quota.QuotaMetricsRecorder;
+import com.ke.bella.openapi.billing.quota.QuotaRouteDecision;
+import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.protocol.ChannelRouter;
 import com.ke.bella.openapi.protocol.limiter.LimiterManager;
@@ -10,10 +16,12 @@ import com.ke.bella.openapi.protocol.limiter.QpsLimiterManager;
 import com.ke.bella.openapi.service.ApikeyService;
 import com.ke.bella.openapi.tables.pojos.ChannelDB;
 import com.ke.bella.openapi.utils.DateTimeUtils;
+import org.redisson.client.RedisException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class RealtimeTtsAdmissionService {
@@ -25,6 +33,14 @@ public class RealtimeTtsAdmissionService {
     private ChannelRouter router;
     @Autowired
     private LimiterManager limiterManager;
+    @Autowired(required = false)
+    private QuotaRouteResolver quotaRouteResolver;
+    @Autowired(required = false)
+    private QuotaCircuitBreaker quotaCircuitBreaker;
+    @Autowired(required = false)
+    private QuotaFallbackPolicy quotaFallbackPolicy;
+    @Autowired(required = false)
+    private QuotaMetricsRecorder quotaMetricsRecorder;
 
     public ChannelDB admit(String endpoint, String model, ApikeyInfo apikey, boolean mock) {
         QpsCheckResult qps = qpsLimiterManager.checkLimit(apikey.getCode(), apikey.getQpsLimit());
@@ -45,6 +61,50 @@ public class RealtimeTtsAdmissionService {
 
     private void checkMonthQuota(ApikeyInfo apikey) {
         String currentMonth = DateTimeUtils.getCurrentMonth();
+        if(!shouldGuardWithCircuitBreaker(apikey)) {
+            checkChildAndParentQuota(apikey, currentMonth);
+            return;
+        }
+        QuotaCircuitBreaker.Permit permit = quotaCircuitBreaker.tryAcquire();
+        if(!permit.isAllowed()) {
+            quotaFallbackPolicy.enforce(apikey, EndpointContext.getProcessData());
+            return;
+        }
+        long startNs = System.nanoTime();
+        boolean recorded = false;
+        try {
+            checkChildAndParentQuota(apikey, currentMonth);
+            quotaCircuitBreaker.recordSuccess(permit, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+            recorded = true;
+        } catch (BellaException.RateLimitException e) {
+            // 业务 429 说明 Redis 工作正常，严禁计入熔断失败或降级
+            quotaCircuitBreaker.recordSuccess(permit, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+            recorded = true;
+            throw e;
+        } catch (QuotaLedgerException | RedisException e) {
+            quotaCircuitBreaker.recordInfraFailure(permit);
+            recorded = true;
+            if(quotaMetricsRecorder != null) {
+                quotaMetricsRecorder.recordFreezeResult(QuotaMetricsRecorder.RESULT_INFRA_ERROR);
+            }
+            quotaFallbackPolicy.enforce(apikey, EndpointContext.getProcessData());
+        } finally {
+            if(!recorded) {
+                quotaCircuitBreaker.recordInfraFailure(permit);
+            }
+        }
+    }
+
+    private boolean shouldGuardWithCircuitBreaker(ApikeyInfo apikey) {
+        if(apikey == null || quotaRouteResolver == null || quotaCircuitBreaker == null
+                || quotaFallbackPolicy == null || !quotaCircuitBreaker.isEnabled()) {
+            return false;
+        }
+        QuotaRouteDecision route = quotaRouteResolver.resolve(apikey);
+        return route != null && route.isEnforce();
+    }
+
+    private void checkChildAndParentQuota(ApikeyInfo apikey, String currentMonth) {
         if(apikey.getParentInfo() == null
                 || (apikey.getMonthQuota() != null && apikey.getMonthQuota().compareTo(BigDecimal.ZERO) > 0)) {
             BigDecimal quotaYuan = apikey.getMonthQuota() == null ? BigDecimal.ZERO : apikey.getMonthQuota();

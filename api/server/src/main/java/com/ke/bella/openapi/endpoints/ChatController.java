@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -27,12 +28,18 @@ import com.ke.bella.openapi.apikey.ApikeyInfo;
 import com.ke.bella.openapi.billing.quota.QuotaAmountConverter;
 import com.ke.bella.openapi.billing.quota.QuotaBillingProperties;
 import com.ke.bella.openapi.billing.quota.QuotaCancelRequest;
+import com.ke.bella.openapi.billing.quota.QuotaCircuitBreaker;
 import com.ke.bella.openapi.billing.quota.QuotaEstimator;
+import com.ke.bella.openapi.billing.quota.QuotaFallbackPolicy;
 import com.ke.bella.openapi.billing.quota.QuotaFreezeRequest;
 import com.ke.bella.openapi.billing.quota.QuotaFreezeResult;
+import com.ke.bella.openapi.billing.quota.QuotaLedgerException;
+import com.ke.bella.openapi.billing.quota.QuotaMetricsRecorder;
+import com.ke.bella.openapi.billing.quota.QuotaMode;
 import com.ke.bella.openapi.billing.quota.QuotaRouteDecision;
 import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
 import com.ke.bella.openapi.billing.quota.RedisQuotaLedgerService;
+import org.redisson.client.RedisException;
 import com.ke.bella.openapi.common.exception.BizParamCheckException;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.endpoints.async.AsyncExecutor;
@@ -97,6 +104,12 @@ public class ChatController {
     private RedisQuotaLedgerService redisQuotaLedgerService;
     @Autowired(required = false)
     private QuotaBillingProperties quotaBillingProperties;
+    @Autowired(required = false)
+    private QuotaCircuitBreaker quotaCircuitBreaker;
+    @Autowired(required = false)
+    private QuotaFallbackPolicy quotaFallbackPolicy;
+    @Autowired(required = false)
+    private QuotaMetricsRecorder quotaMetricsRecorder;
 
     @PostMapping("/completions")
     public Object completion(HttpServletRequest httpRequest, HttpServletResponse httpResponse) throws IOException {
@@ -262,6 +275,9 @@ public class ChatController {
         if(route == null || route.isOff()) {
             return null;
         }
+        if(route.isEnforce() && processData.isQuotaFallbackOpen()) {
+            return null;
+        }
 
         int inputTokens = quotaEstimator.estimateInputTokens(request);
         long maxFrozenMicroCents = quotaEstimator.estimateMaxFrozenMicroCents(request, model, channels, inputTokens);
@@ -287,13 +303,31 @@ public class ChatController {
                 .build();
 
         if(route.isShadow()) {
+            QuotaCircuitBreaker.Permit permit = quotaCircuitBreaker != null
+                    ? quotaCircuitBreaker.tryAcquire()
+                    : QuotaCircuitBreaker.Permit.BYPASSED;
+            if(!permit.isAllowed()) {
+                log.warn("[QUOTA-SHADOW] freeze skipped because circuit breaker is OPEN: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode());
+                return route;
+            }
+            long startNs = System.nanoTime();
+            boolean recorded = false;
             try {
                 QuotaFreezeResult result = redisQuotaLedgerService.freeze(freezeRequest);
+                long elapsedNs = System.nanoTime() - startNs;
+                recordFreezeLatency(QuotaMode.SHADOW, elapsedNs);
+                if(quotaCircuitBreaker != null) {
+                    quotaCircuitBreaker.recordSuccess(permit, TimeUnit.NANOSECONDS.toMillis(elapsedNs));
+                }
+                recorded = true;
                 if(result != null) {
                     if(result.isFrozen()
                             || (result.isAlreadyExists() && "FROZEN".equals(result.getExistingStatus()))) {
+                        recordFreezeResult(QuotaMetricsRecorder.RESULT_OK);
                         markQuotaFrozen(processData, month, route.getMode().name(), inputTokens);
                     } else if(result.isRejected()) {
+                        recordFreezeResult(QuotaMetricsRecorder.RESULT_INSUFFICIENT);
                         log.warn("[QUOTA-SHADOW] freeze would reject: requestId={}, akCode={}, status={}, usedMicroCents={}, frozenMicroCents={}",
                                 processData.getRequestId(), route.getAkCode(), result.getStatus(),
                                 result.getCurrentUsedMicroCents(), result.getCurrentFrozenMicroCents());
@@ -302,21 +336,75 @@ public class ChatController {
                                 processData.getRequestId(), result.getExistingStatus());
                     }
                 }
-            } catch (RuntimeException e) {
+            } catch (QuotaLedgerException | RedisException e) {
+                recordFreezeLatency(QuotaMode.SHADOW, System.nanoTime() - startNs);
+                if(quotaCircuitBreaker != null) {
+                    quotaCircuitBreaker.recordInfraFailure(permit);
+                }
+                recorded = true;
+                recordFreezeResult(QuotaMetricsRecorder.RESULT_INFRA_ERROR);
                 log.warn("[QUOTA-SHADOW] freeze failed and ignored: requestId={}, akCode={}",
                         processData.getRequestId(), route.getAkCode(), e);
+            } catch (RuntimeException e) {
+                recordFreezeLatency(QuotaMode.SHADOW, System.nanoTime() - startNs);
+                recorded = true;
+                log.warn("[QUOTA-SHADOW] freeze failed and ignored: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode(), e);
+            } finally {
+                if(!recorded && quotaCircuitBreaker != null) {
+                    quotaCircuitBreaker.recordInfraFailure(permit);
+                }
             }
             return route;
         }
 
-        QuotaFreezeResult result = redisQuotaLedgerService.freeze(freezeRequest);
+        QuotaCircuitBreaker.Permit permit = quotaCircuitBreaker != null
+                ? quotaCircuitBreaker.tryAcquire()
+                : QuotaCircuitBreaker.Permit.BYPASSED;
+        if(!permit.isAllowed()) {
+            enforceQuotaFallbackOrUnavailable(apikey, processData);
+            return null;
+        }
+
+        long startNs = System.nanoTime();
+        boolean recorded = false;
+        QuotaFreezeResult result;
+        try {
+            result = redisQuotaLedgerService.freeze(freezeRequest);
+            long elapsedNs = System.nanoTime() - startNs;
+            recordFreezeLatency(QuotaMode.ENFORCE, elapsedNs);
+            // 无论 OK 或业务 429，Redis 基础设施均正常，严禁计入熔断失败
+            if(quotaCircuitBreaker != null) {
+                quotaCircuitBreaker.recordSuccess(permit, TimeUnit.NANOSECONDS.toMillis(elapsedNs));
+            }
+            recorded = true;
+        } catch (QuotaLedgerException | RedisException e) {
+            recordFreezeLatency(QuotaMode.ENFORCE, System.nanoTime() - startNs);
+            if(quotaCircuitBreaker != null) {
+                quotaCircuitBreaker.recordInfraFailure(permit);
+            }
+            recorded = true;
+            recordFreezeResult(QuotaMetricsRecorder.RESULT_INFRA_ERROR);
+            if(quotaFallbackPolicy != null) {
+                quotaFallbackPolicy.enforce(apikey, processData);
+                return null;
+            }
+            throw e;
+        } finally {
+            if(!recorded && quotaCircuitBreaker != null) {
+                quotaCircuitBreaker.recordInfraFailure(permit);
+            }
+        }
+
         if(result != null) {
             if(result.isRejected()) {
+                recordFreezeResult(QuotaMetricsRecorder.RESULT_INSUFFICIENT);
                 EndpointContext.markPreChannelFailure(EndpointProcessData.FailureStage.ADMISSION);
                 throw new BellaException.RateLimitException(buildFreezeRejectionMessage(result, apikey));
             }
             if(result.isFrozen()
                     || (result.isAlreadyExists() && "FROZEN".equals(result.getExistingStatus()))) {
+                recordFreezeResult(QuotaMetricsRecorder.RESULT_OK);
                 markQuotaFrozen(processData, month, route.getMode().name(), inputTokens);
             } else if(result.isAlreadyExists()) {
                 log.warn("Quota freeze already exists in non-FROZEN state: requestId={}, akCode={}, existingStatus={}",
@@ -324,6 +412,27 @@ public class ChatController {
             }
         }
         return route;
+    }
+
+    private void enforceQuotaFallbackOrUnavailable(ApikeyInfo apikey, EndpointProcessData processData) {
+        if(quotaFallbackPolicy != null) {
+            quotaFallbackPolicy.enforce(apikey, processData);
+            return;
+        }
+        EndpointContext.markPreChannelFailure(EndpointProcessData.FailureStage.ADMISSION);
+        throw new BellaException.ServiceUnavailableException("配额服务暂时不可用，请稍后重试");
+    }
+
+    private void recordFreezeLatency(QuotaMode mode, long elapsedNs) {
+        if(quotaMetricsRecorder != null) {
+            quotaMetricsRecorder.recordFreezeLatency(mode, elapsedNs);
+        }
+    }
+
+    private void recordFreezeResult(String result) {
+        if(quotaMetricsRecorder != null) {
+            quotaMetricsRecorder.recordFreezeResult(result);
+        }
     }
 
     private static void markQuotaFrozen(EndpointProcessData processData, String month, String freezeMode, int estimatedInputTokens) {
@@ -349,6 +458,12 @@ public class ChatController {
         if(processData == null || !processData.isQuotaFrozen() || processData.isQuotaCancelled()
                 || route == null || redisQuotaLedgerService == null
                 || StringUtils.isBlank(processData.getRequestId())) {
+            return;
+        }
+        if(quotaCircuitBreaker != null && quotaCircuitBreaker.isEnabled()
+                && quotaCircuitBreaker.getState() == QuotaCircuitBreaker.State.OPEN) {
+            log.warn("Skip quota cancel while circuit breaker is OPEN (Reaper will reclaim): requestId={}, akCode={}, mode={}",
+                    processData.getRequestId(), route.getAkCode(), route.getMode());
             return;
         }
         String month = StringUtils.defaultIfBlank(processData.getQuotaMonth(), DateTimeUtils.getCurrentMonth());

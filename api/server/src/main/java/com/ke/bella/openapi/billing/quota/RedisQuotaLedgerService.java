@@ -57,11 +57,19 @@ public class RedisQuotaLedgerService {
     private final RedissonClient redissonClient;
     private final LuaScriptExecutor luaScriptExecutor;
     private final QuotaDbCostLoader dbCostLoader;
+    private final QuotaMetricsRecorder metricsRecorder;
+
+    public RedisQuotaLedgerService(RedissonClient redissonClient,
+            LuaScriptExecutor luaScriptExecutor,
+            QuotaDbCostLoader dbCostLoader) {
+        this(redissonClient, luaScriptExecutor, dbCostLoader, null);
+    }
 
     @Autowired
     public RedisQuotaLedgerService(RedissonClient redissonClient,
             LuaScriptExecutor luaScriptExecutor,
-            QuotaDbCostLoader dbCostLoader) {
+            QuotaDbCostLoader dbCostLoader,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
         if(redissonClient == null) {
             throw new IllegalArgumentException("redissonClient must not be null");
         }
@@ -74,6 +82,7 @@ public class RedisQuotaLedgerService {
         this.redissonClient = redissonClient;
         this.luaScriptExecutor = luaScriptExecutor;
         this.dbCostLoader = dbCostLoader;
+        this.metricsRecorder = metricsRecorder;
     }
 
     public QuotaFreezeResult freeze(QuotaFreezeRequest request) {
@@ -108,7 +117,7 @@ public class RedisQuotaLedgerService {
                 zsetMember,
                 REQUEST_TTL_SECONDS);
 
-        List<Object> reply = executeWithInitRetry(route, month, () -> executeScript(SCRIPT_FREEZE, keys, args));
+        List<Object> reply = executeWithInitRetry(route, month, () -> executeScript(SCRIPT_FREEZE, keys, args), true);
         String code = asString(reply.get(0));
         switch (code) {
             case "OK":
@@ -400,11 +409,19 @@ public class RedisQuotaLedgerService {
      * 子/父账本均缺失时逐个串行初始化，避免嵌套持锁引发死锁或扩大锁粒度。
      */
     List<Object> executeWithInitRetry(QuotaRouteDecision route, String month, Supplier<List<Object>> scriptInvoker) {
+        return executeWithInitRetry(route, month, scriptInvoker, false);
+    }
+
+    List<Object> executeWithInitRetry(QuotaRouteDecision route, String month, Supplier<List<Object>> scriptInvoker,
+            boolean recordNeedInitMetric) {
         for (int attempt = 0; attempt <= MAX_INIT_RETRIES; attempt++) {
             List<Object> reply = scriptInvoker.get();
             String code = asString(reply.get(0));
             if(!"NEED_INIT".equals(code)) {
                 return reply;
+            }
+            if(recordNeedInitMetric && metricsRecorder != null) {
+                metricsRecorder.recordFreezeResult(QuotaMetricsRecorder.RESULT_NEED_INIT);
             }
             if(attempt == MAX_INIT_RETRIES) {
                 throw new QuotaLedgerException("Quota balance still NEED_INIT after " + MAX_INIT_RETRIES
