@@ -59,14 +59,17 @@ public class QuotaStreamPelRecoveryTask {
     private final MessageBatchProcessor batchProcessor;
     private final QuotaReconcileDiffRepo reconcileDiffRepo;
     private final String recoveryConsumerName;
+    private final QuotaMetricsRecorder metricsRecorder;
 
     @Autowired
     public QuotaStreamPelRecoveryTask(RedissonClient redissonClient,
             QuotaBillingProperties properties,
             QuotaCommitStreamConsumer consumer,
-            QuotaReconcileDiffRepo reconcileDiffRepo) {
+            QuotaReconcileDiffRepo reconcileDiffRepo,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
         this(redissonClient, properties, consumer::processEntries, reconcileDiffRepo,
-                "quota-pel-recovery-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8));
+                "quota-pel-recovery-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8),
+                metricsRecorder);
     }
 
     public QuotaStreamPelRecoveryTask(RedissonClient redissonClient,
@@ -74,11 +77,21 @@ public class QuotaStreamPelRecoveryTask {
             MessageBatchProcessor batchProcessor,
             QuotaReconcileDiffRepo reconcileDiffRepo,
             String recoveryConsumerName) {
+        this(redissonClient, properties, batchProcessor, reconcileDiffRepo, recoveryConsumerName, null);
+    }
+
+    public QuotaStreamPelRecoveryTask(RedissonClient redissonClient,
+            QuotaBillingProperties properties,
+            MessageBatchProcessor batchProcessor,
+            QuotaReconcileDiffRepo reconcileDiffRepo,
+            String recoveryConsumerName,
+            QuotaMetricsRecorder metricsRecorder) {
         this.redissonClient = redissonClient;
         this.properties = properties;
         this.batchProcessor = batchProcessor;
         this.reconcileDiffRepo = reconcileDiffRepo;
         this.recoveryConsumerName = recoveryConsumerName;
+        this.metricsRecorder = metricsRecorder;
     }
 
     public QuotaPelRecoveryResult recoverShardOnce(int shard, long minIdleMs) {
@@ -140,6 +153,9 @@ public class QuotaStreamPelRecoveryTask {
         // 获取空闲的待处理条目
         List<PendingEntry> pendingEntries = listIdlePendingEntries(stream, groupName, minIdleMs, batchSize);
         if(pendingEntries == null || pendingEntries.isEmpty()) {
+            if(minIdleMs == 0L && metricsRecorder != null) {
+                metricsRecorder.recordStreamPendingForKey(streamKey, 0L);
+            }
             return QuotaPelRecoveryResult.empty();
         }
 
@@ -316,12 +332,18 @@ public class QuotaStreamPelRecoveryTask {
     public long trimStreamSafely(String streamKey, boolean exact) {
         RStream<String, String> stream = redissonClient.getStream(streamKey, StringCodec.INSTANCE);
         if(!stream.isExists()) {
+            if(metricsRecorder != null) {
+                metricsRecorder.recordStreamPendingForKey(streamKey, 0L);
+            }
             return 0L;
         }
 
         String groupName = properties.getStream().getGroupName();
         StreamGroup targetGroup = findGroup(stream, groupName);
         if(targetGroup == null) {
+            if(metricsRecorder != null) {
+                metricsRecorder.recordStreamPendingForKey(streamKey, 0L);
+            }
             return 0L;
         }
 
@@ -331,9 +353,16 @@ public class QuotaStreamPelRecoveryTask {
         } catch (RedisException e) {
             String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
             if(msg.contains("nogroup") || msg.contains("no such key")) {
+                if(metricsRecorder != null) {
+                    metricsRecorder.recordStreamPendingForKey(streamKey, 0L);
+                }
                 return 0L;
             }
             throw e;
+        }
+
+        if(pendingInfo != null && metricsRecorder != null) {
+            metricsRecorder.recordStreamPendingForKey(streamKey, pendingInfo.getTotal());
         }
 
         long totalTrimmed = 0L;

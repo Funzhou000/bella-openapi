@@ -30,13 +30,17 @@ import com.ke.bella.openapi.apikey.ApikeyInfo;
 import com.ke.bella.openapi.billing.quota.QuotaBillingProperties;
 import com.ke.bella.openapi.billing.quota.QuotaCancelRequest;
 import com.ke.bella.openapi.billing.quota.QuotaCancelResult;
+import com.ke.bella.openapi.billing.quota.QuotaCircuitBreaker;
 import com.ke.bella.openapi.billing.quota.QuotaEstimator;
+import com.ke.bella.openapi.billing.quota.QuotaFallbackPolicy;
 import com.ke.bella.openapi.billing.quota.QuotaFreezeRequest;
 import com.ke.bella.openapi.billing.quota.QuotaFreezeResult;
 import com.ke.bella.openapi.billing.quota.QuotaLedgerException;
+import com.ke.bella.openapi.billing.quota.QuotaMetricsRecorder;
 import com.ke.bella.openapi.billing.quota.QuotaMode;
 import com.ke.bella.openapi.billing.quota.QuotaRouteResolver;
 import com.ke.bella.openapi.billing.quota.RedisQuotaLedgerService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.ke.bella.openapi.common.EntityConstants;
 import com.ke.bella.openapi.common.exception.BellaException;
 import com.ke.bella.openapi.protocol.AdaptorManager;
@@ -406,6 +410,140 @@ public class ChatControllerTest {
         assertEquals(12, usage.getPrompt_tokens());
         assertEquals(8, usage.getCompletion_tokens());
         assertEquals(20, usage.getTotal_tokens());
+    }
+
+    @Test
+    public void enforceFreezeCircuitOpenFailsClosed503ForPersonAndFailOpenForOrg() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RecordingQuotaLedgerService ledger = wireQuotaWithResilience(QuotaMode.ENFORCE, registry);
+        QuotaCircuitBreaker cb = (QuotaCircuitBreaker) ReflectionTestUtils.getField(controller, "quotaCircuitBreaker");
+        for (int i = 0; i < 20; i++) {
+            cb.recordInfraFailure(cb.tryAcquire());
+        }
+        assertEquals(QuotaCircuitBreaker.State.OPEN, cb.getState());
+        router.channels = Collections.singletonList(billableChannel("ch-ok", "url-success", "1.0", "2.0"));
+
+        // person AK -> 503，完全跳过 Redis
+        EndpointContext.setApikey(ApikeyInfo.builder()
+                .apikey("ak").code("ak-person").ownerType(EntityConstants.PERSON)
+                .monthQuota(new BigDecimal("200.00")).safetyLevel((byte) 40).build());
+        EndpointContext.getProcessData().setRequestId("req-cb-person");
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected 503 for person AK when circuit breaker is OPEN");
+        } catch (BellaException.ServiceUnavailableException e) {
+            assertEquals(Integer.valueOf(503), e.getHttpCode());
+        }
+        assertEquals(0, ledger.freezeRequests.size());
+        assertEquals(1.0d, registry.find(QuotaMetricsRecorder.METRIC_FREEZE_TOTAL)
+                .tag("result", QuotaMetricsRecorder.RESULT_FALLBACK_CLOSED).counter().count(), 0.0001d);
+
+        // org AK -> Fail-Open 放行，完全跳过 Redis，置 quotaFallbackOpen=true
+        EndpointContext.clearAll();
+        EndpointContext.setApikey(ApikeyInfo.builder()
+                .apikey("ak").code("ak-org").ownerType(EntityConstants.ORG)
+                .monthQuota(new BigDecimal("1000.00")).safetyLevel((byte) 40).build());
+        EndpointContext.getProcessData().setRequestId("req-cb-org");
+        CompletionResponse resp = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+        assertNotNull(resp);
+        assertEquals(0, ledger.freezeRequests.size());
+        assertTrue(EndpointContext.getProcessData().isQuotaFallbackOpen());
+        assertEquals(1.0d, registry.find(QuotaMetricsRecorder.METRIC_FREEZE_TOTAL)
+                .tag("result", QuotaMetricsRecorder.RESULT_FALLBACK_OPEN).counter().count(), 0.0001d);
+    }
+
+    @Test
+    public void enforceFreezeSkipsWhenAlreadyMarkedFallbackOpenByInterceptor() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RecordingQuotaLedgerService ledger = wireQuotaWithResilience(QuotaMode.ENFORCE, registry);
+        router.channels = Collections.singletonList(billableChannel("ch-ok", "url-success", "1.0", "2.0"));
+        EndpointContext.setApikey(ApikeyInfo.builder()
+                .apikey("ak").code("ak-org-marked").ownerType(EntityConstants.ORG)
+                .monthQuota(new BigDecimal("1000.00")).safetyLevel((byte) 40).build());
+        EndpointContext.getProcessData().setRequestId("req-cb-marked");
+        EndpointContext.getProcessData().setQuotaFallbackOpen(true);
+
+        CompletionResponse resp = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+        assertNotNull(resp);
+        assertEquals(0, ledger.freezeRequests.size());
+        assertTrue(EndpointContext.getProcessData().isQuotaFallbackOpen());
+    }
+
+    @Test
+    public void enforceFreezeBusiness429RecordsSuccessAndNeverTripsCircuitBreaker() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RecordingQuotaLedgerService ledger = wireQuotaWithResilience(QuotaMode.ENFORCE, registry);
+        QuotaCircuitBreaker cb = (QuotaCircuitBreaker) ReflectionTestUtils.getField(controller, "quotaCircuitBreaker");
+        ledger.nextFreezeResult = QuotaFreezeResult.builder()
+                .status(QuotaFreezeResult.Status.REJECT_CHILD_QUOTA)
+                .currentUsedMicroCents(100_000L)
+                .currentFrozenMicroCents(0L)
+                .build();
+        router.channels = Collections.singletonList(billableChannel("ch-ok", "url-success", "1.0", "2.0"));
+
+        for (int i = 0; i < 25; i++) {
+            try {
+                ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+                fail("Expected 429 on quota rejection");
+            } catch (BellaException.RateLimitException e) {
+                assertEquals(Integer.valueOf(429), e.getHttpCode());
+            }
+        }
+        assertEquals(QuotaCircuitBreaker.State.CLOSED, cb.getState());
+        assertEquals(0, cb.getConsecutiveFailures());
+        assertEquals(25.0d, registry.find(QuotaMetricsRecorder.METRIC_FREEZE_TOTAL)
+                .tag("result", QuotaMetricsRecorder.RESULT_INSUFFICIENT).counter().count(), 0.0001d);
+    }
+
+    @Test
+    public void enforceFreezeInfraExceptionTripsCircuitAndDegrades() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RecordingQuotaLedgerService ledger = wireQuotaWithResilience(QuotaMode.ENFORCE, registry);
+        QuotaCircuitBreaker cb = (QuotaCircuitBreaker) ReflectionTestUtils.getField(controller, "quotaCircuitBreaker");
+        ledger.freezeException = new QuotaLedgerException("redis timeout");
+        router.channels = Collections.singletonList(billableChannel("ch-ok", "url-success", "1.0", "2.0"));
+        EndpointContext.setApikey(ApikeyInfo.builder()
+                .apikey("ak").code("ak-person-err").ownerType(EntityConstants.PERSON)
+                .monthQuota(new BigDecimal("100.00")).safetyLevel((byte) 40).build());
+        EndpointContext.getProcessData().setRequestId("req-cb-err");
+
+        try {
+            ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+            fail("Expected 503 after infra error fallback");
+        } catch (BellaException.ServiceUnavailableException e) {
+            assertEquals(Integer.valueOf(503), e.getHttpCode());
+        }
+        assertEquals(1, cb.getConsecutiveFailures());
+        assertEquals(1.0d, registry.find(QuotaMetricsRecorder.METRIC_FREEZE_TOTAL)
+                .tag("result", QuotaMetricsRecorder.RESULT_INFRA_ERROR).counter().count(), 0.0001d);
+    }
+
+    @Test
+    public void shadowFreezeInfraExceptionNeverReturns503AndRecordsInfraError() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RecordingQuotaLedgerService ledger = wireQuotaWithResilience(QuotaMode.SHADOW, registry);
+        QuotaCircuitBreaker cb = (QuotaCircuitBreaker) ReflectionTestUtils.getField(controller, "quotaCircuitBreaker");
+        ledger.freezeException = new QuotaLedgerException("shadow redis down");
+        router.channels = Collections.singletonList(billableChannel("ch-ok", "url-success", "1.0", "2.0"));
+
+        CompletionResponse resp = ReflectionTestUtils.invokeMethod(controller, "processCompletionRequest", ENDPOINT, MODEL, textRequest(false, 200));
+        assertNotNull(resp);
+        assertEquals("url-success", resp.getId());
+        assertEquals(1, cb.getConsecutiveFailures());
+        assertEquals(1.0d, registry.find(QuotaMetricsRecorder.METRIC_FREEZE_TOTAL)
+                .tag("result", QuotaMetricsRecorder.RESULT_INFRA_ERROR).counter().count(), 0.0001d);
+    }
+
+    private RecordingQuotaLedgerService wireQuotaWithResilience(QuotaMode mode, SimpleMeterRegistry registry) {
+        RecordingQuotaLedgerService ledger = wireQuota(mode);
+        QuotaBillingProperties properties = (QuotaBillingProperties) ReflectionTestUtils.getField(controller, "quotaBillingProperties");
+        QuotaCircuitBreaker cb = new QuotaCircuitBreaker(properties);
+        QuotaMetricsRecorder recorder = new QuotaMetricsRecorder(registry, cb);
+        QuotaFallbackPolicy policy = new QuotaFallbackPolicy(properties, recorder);
+        ReflectionTestUtils.setField(controller, "quotaCircuitBreaker", cb);
+        ReflectionTestUtils.setField(controller, "quotaFallbackPolicy", policy);
+        ReflectionTestUtils.setField(controller, "quotaMetricsRecorder", recorder);
+        return ledger;
     }
 
     private RecordingQuotaLedgerService wireQuota(QuotaMode mode) {

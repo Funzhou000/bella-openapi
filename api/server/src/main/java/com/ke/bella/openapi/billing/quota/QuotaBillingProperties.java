@@ -97,6 +97,11 @@ public class QuotaBillingProperties {
      */
     private ReconcileProperties reconcile = new ReconcileProperties();
 
+    /**
+     * Redis 故障熔断与分级降级配置（RFC §7.2）。
+     */
+    private CircuitBreakerProperties circuitBreaker = new CircuitBreakerProperties();
+
     public long getEffectiveNonStreamFreezeExpireMs() {
         return nonStreamFreezeExpireMs > 0L ? nonStreamFreezeExpireMs : DEFAULT_NON_STREAM_FREEZE_EXPIRE_MS;
     }
@@ -205,6 +210,94 @@ public class QuotaBillingProperties {
             return (maxAutoFixRatio != null && maxAutoFixRatio.compareTo(BigDecimal.ZERO) >= 0)
                     ? maxAutoFixRatio
                     : DEFAULT_MAX_AUTO_FIX_RATIO;
+        }
+    }
+
+    @Data
+    public static class CircuitBreakerProperties {
+        private static final String DEFAULT_CLUSTER_NAME = "default";
+        private static final long DEFAULT_TIMEOUT_MS = 200L;
+        private static final int DEFAULT_WINDOW_SECONDS = 10;
+        private static final double DEFAULT_ERROR_RATE_THRESHOLD = 0.05d;
+        private static final int DEFAULT_MIN_SAMPLES = 20;
+        private static final int DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD = 20;
+        private static final int DEFAULT_OPEN_COOLDOWN_SECONDS = 30;
+        private static final int DEFAULT_HALF_OPEN_PROBE_COUNT = 5;
+        private static final BigDecimal DEFAULT_FAIL_CLOSED_QUOTA_THRESHOLD_YUAN = new BigDecimal("50.00");
+        private static final double DEFAULT_FAIL_OPEN_LOCAL_QPS_PER_AK = 5.0d;
+        private static final long DEFAULT_FAIL_OPEN_LIMITER_MAX_SIZE = 10_000L;
+        private static final long DEFAULT_FAIL_OPEN_LIMITER_EXPIRE_MINUTES = 10L;
+
+        private boolean enabled = true;
+        private String clusterName = DEFAULT_CLUSTER_NAME;
+        private long timeoutMs = DEFAULT_TIMEOUT_MS;
+        private int windowSeconds = DEFAULT_WINDOW_SECONDS;
+        private double errorRateThreshold = DEFAULT_ERROR_RATE_THRESHOLD;
+        private int minSamples = DEFAULT_MIN_SAMPLES;
+        private int consecutiveFailureThreshold = DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD;
+        private int openCooldownSeconds = DEFAULT_OPEN_COOLDOWN_SECONDS;
+        private int halfOpenProbeCount = DEFAULT_HALF_OPEN_PROBE_COUNT;
+        private BigDecimal failClosedQuotaThresholdYuan = DEFAULT_FAIL_CLOSED_QUOTA_THRESHOLD_YUAN;
+        private double failOpenLocalQpsPerAk = DEFAULT_FAIL_OPEN_LOCAL_QPS_PER_AK;
+        private long failOpenLimiterMaxSize = DEFAULT_FAIL_OPEN_LIMITER_MAX_SIZE;
+        private long failOpenLimiterExpireMinutes = DEFAULT_FAIL_OPEN_LIMITER_EXPIRE_MINUTES;
+
+        public String getEffectiveClusterName() {
+            return StringUtils.isNotBlank(clusterName) ? clusterName.trim() : DEFAULT_CLUSTER_NAME;
+        }
+
+        public long getEffectiveTimeoutMs() {
+            return timeoutMs > 0L ? timeoutMs : DEFAULT_TIMEOUT_MS;
+        }
+
+        public int getEffectiveWindowSeconds() {
+            return windowSeconds > 0 ? windowSeconds : DEFAULT_WINDOW_SECONDS;
+        }
+
+        public double getEffectiveErrorRateThreshold() {
+            return (!Double.isNaN(errorRateThreshold) && errorRateThreshold > 0.0d && errorRateThreshold <= 1.0d)
+                    ? errorRateThreshold
+                    : DEFAULT_ERROR_RATE_THRESHOLD;
+        }
+
+        public int getEffectiveMinSamples() {
+            return minSamples > 0 ? minSamples : DEFAULT_MIN_SAMPLES;
+        }
+
+        public int getEffectiveConsecutiveFailureThreshold() {
+            return consecutiveFailureThreshold > 0
+                    ? consecutiveFailureThreshold
+                    : DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD;
+        }
+
+        public int getEffectiveOpenCooldownSeconds() {
+            return openCooldownSeconds > 0 ? openCooldownSeconds : DEFAULT_OPEN_COOLDOWN_SECONDS;
+        }
+
+        public int getEffectiveHalfOpenProbeCount() {
+            return halfOpenProbeCount > 0 ? halfOpenProbeCount : DEFAULT_HALF_OPEN_PROBE_COUNT;
+        }
+
+        public BigDecimal getEffectiveFailClosedQuotaThresholdYuan() {
+            return (failClosedQuotaThresholdYuan != null && failClosedQuotaThresholdYuan.compareTo(BigDecimal.ZERO) >= 0)
+                    ? failClosedQuotaThresholdYuan
+                    : DEFAULT_FAIL_CLOSED_QUOTA_THRESHOLD_YUAN;
+        }
+
+        public double getEffectiveFailOpenLocalQpsPerAk() {
+            return (!Double.isNaN(failOpenLocalQpsPerAk) && failOpenLocalQpsPerAk > 0.0d)
+                    ? failOpenLocalQpsPerAk
+                    : DEFAULT_FAIL_OPEN_LOCAL_QPS_PER_AK;
+        }
+
+        public long getEffectiveFailOpenLimiterMaxSize() {
+            return failOpenLimiterMaxSize > 0L ? failOpenLimiterMaxSize : DEFAULT_FAIL_OPEN_LIMITER_MAX_SIZE;
+        }
+
+        public long getEffectiveFailOpenLimiterExpireMinutes() {
+            return failOpenLimiterExpireMinutes > 0L
+                    ? failOpenLimiterExpireMinutes
+                    : DEFAULT_FAIL_OPEN_LIMITER_EXPIRE_MINUTES;
         }
     }
 }

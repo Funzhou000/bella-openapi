@@ -7,6 +7,7 @@ import java.util.Map;
 
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.redisson.client.RedisException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -57,6 +58,16 @@ public class QuotaSettlementService {
     private final QuotaReconcileDiffRepo reconcileDiffRepo;
     private final QuotaBillingProperties properties;
     private final CostLogHandler.CostScripFetcher costScripFetcher;
+    private final QuotaCircuitBreaker circuitBreaker;
+
+    public QuotaSettlementService(QuotaRouteResolver routeResolver,
+            QuotaEstimator estimator,
+            RedisQuotaLedgerService ledgerService,
+            QuotaReconcileDiffRepo reconcileDiffRepo,
+            QuotaBillingProperties properties,
+            CostLogHandler.CostScripFetcher costScripFetcher) {
+        this(routeResolver, estimator, ledgerService, reconcileDiffRepo, properties, costScripFetcher, null);
+    }
 
     @Autowired
     public QuotaSettlementService(QuotaRouteResolver routeResolver,
@@ -64,13 +75,15 @@ public class QuotaSettlementService {
             RedisQuotaLedgerService ledgerService,
             QuotaReconcileDiffRepo reconcileDiffRepo,
             QuotaBillingProperties properties,
-            @Autowired(required = false) CostLogHandler.CostScripFetcher costScripFetcher) {
+            @Autowired(required = false) CostLogHandler.CostScripFetcher costScripFetcher,
+            @Autowired(required = false) QuotaCircuitBreaker circuitBreaker) {
         this.routeResolver = routeResolver;
         this.estimator = estimator;
         this.ledgerService = ledgerService;
         this.reconcileDiffRepo = reconcileDiffRepo;
         this.properties = properties;
         this.costScripFetcher = costScripFetcher;
+        this.circuitBreaker = circuitBreaker;
     }
 
     /**
@@ -89,12 +102,43 @@ public class QuotaSettlementService {
             return;
         }
 
+        if(processData.isQuotaFallbackOpen() && !processData.isQuotaFrozen()) {
+            settleFallbackOpenLocally(processData, route);
+            return;
+        }
+
         String month = StringUtils.defaultIfBlank(processData.getQuotaMonth(), DateTimeUtils.getCurrentMonth());
         if(processData.isQuotaFrozen()) {
             settleFrozenRequest(processData, route, month);
         } else {
             settleUnfrozenRequest(processData, route, month);
         }
+    }
+
+    private void settleFallbackOpenLocally(EndpointProcessData processData, QuotaRouteDecision route) {
+        if(!route.isEnforce()) {
+            return;
+        }
+        if(processData.isBillingSkipped()
+                || EndpointProcessData.CostExpectation.NOT_APPLICABLE.equals(processData.getCostExpectation())
+                || (hasResponseError(processData) && processData.getQuotaUpstreamUsage() == null)) {
+            markEnforceSettled(processData, BigDecimal.ZERO, null);
+            return;
+        }
+        Object usageOverride = processData.getQuotaUpstreamUsage();
+        CostCalculationResult calc = calculateCost(processData, usageOverride);
+        if(usageOverride != null) {
+            processData.setUsage(usageOverride);
+        }
+        markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+        log.warn("[QUOTA-FALLBACK-OPEN] Settled locally without Redis directCommit (pending T+1 backfill): requestId={}, akCode={}, costCents={}",
+                processData.getRequestId(), route.getAkCode(), calc.getCostCents());
+    }
+
+    private boolean isCircuitOpen() {
+        return circuitBreaker != null
+                && circuitBreaker.isEnabled()
+                && circuitBreaker.getState() == QuotaCircuitBreaker.State.OPEN;
     }
 
     /**
@@ -234,13 +278,35 @@ public class QuotaSettlementService {
         QuotaCommitRequest commitRequest = buildCommitRequest(route, processData, month, actualMicroCents, billingSource);
 
         if(route.isShadow()) {
+            if(isCircuitOpen()) {
+                log.warn("[QUOTA-SHADOW] commit skipped while circuit breaker is OPEN: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode());
+                return;
+            }
             try {
                 QuotaCommitResult result = ledgerService.commit(commitRequest);
                 recordReconcileAlertIfNeeded(result, route, processData, month, billingSource);
+            } catch (QuotaLedgerException | RedisException e) {
+                if(circuitBreaker != null) {
+                    circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+                }
+                log.warn("[QUOTA-SHADOW] commit failed and ignored: requestId={}, akCode={}, billingSource={}",
+                        processData.getRequestId(), route.getAkCode(), billingSource, e);
             } catch (RuntimeException e) {
                 log.warn("[QUOTA-SHADOW] commit failed and ignored: requestId={}, akCode={}, billingSource={}",
                         processData.getRequestId(), route.getAkCode(), billingSource, e);
             }
+            return;
+        }
+
+        if(isCircuitOpen()) {
+            processData.setQuotaFallbackOpen(true);
+            if(usageForCalc != null) {
+                processData.setUsage(usageForCalc);
+            }
+            markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+            log.warn("[QUOTA-DEGRADED] commit skipped while circuit breaker is OPEN (pending T+1 backfill): requestId={}, akCode={}, costCents={}",
+                    processData.getRequestId(), route.getAkCode(), calc.getCostCents());
             return;
         }
 
@@ -251,6 +317,17 @@ public class QuotaSettlementService {
                 processData.setUsage(usageForCalc);
             }
             markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+        } catch (QuotaLedgerException | RedisException e) {
+            if(circuitBreaker != null) {
+                circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+            }
+            processData.setQuotaFallbackOpen(true);
+            if(usageForCalc != null) {
+                processData.setUsage(usageForCalc);
+            }
+            markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+            log.error("[QUOTA-DEGRADED] Quota commit failed, marked fallback open for backfill: requestId={}, akCode={}, billingSource={}",
+                    processData.getRequestId(), route.getAkCode(), billingSource, e);
         } catch (RuntimeException e) {
             log.error("Quota commit failed: requestId={}, akCode={}, billingSource={}",
                     processData.getRequestId(), route.getAkCode(), billingSource, e);
@@ -260,9 +337,20 @@ public class QuotaSettlementService {
     private void cancelFrozenRequest(EndpointProcessData processData, QuotaRouteDecision route, String month) {
         if(route.isShadow()) {
             if(!processData.isQuotaCancelled()) {
+                if(isCircuitOpen()) {
+                    log.warn("[QUOTA-SHADOW] cancel skipped while circuit breaker is OPEN: requestId={}, akCode={}",
+                            processData.getRequestId(), route.getAkCode());
+                    return;
+                }
                 try {
                     ledgerService.cancel(buildCancelRequest(route, processData, month));
                     processData.setQuotaCancelled(true);
+                } catch (QuotaLedgerException | RedisException e) {
+                    if(circuitBreaker != null) {
+                        circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+                    }
+                    log.warn("[QUOTA-SHADOW] cancel failed and ignored: requestId={}, akCode={}",
+                            processData.getRequestId(), route.getAkCode(), e);
                 } catch (RuntimeException e) {
                     log.warn("[QUOTA-SHADOW] cancel failed and ignored: requestId={}, akCode={}",
                             processData.getRequestId(), route.getAkCode(), e);
@@ -272,9 +360,21 @@ public class QuotaSettlementService {
         }
 
         if(!processData.isQuotaCancelled()) {
+            if(isCircuitOpen()) {
+                log.warn("[QUOTA-DEGRADED] cancel skipped while circuit breaker is OPEN (Reaper will reclaim): requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode());
+                return;
+            }
             try {
                 ledgerService.cancel(buildCancelRequest(route, processData, month));
                 processData.setQuotaCancelled(true);
+            } catch (QuotaLedgerException | RedisException e) {
+                if(circuitBreaker != null) {
+                    circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+                }
+                log.error("Quota cancel failed: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode(), e);
+                return;
             } catch (RuntimeException e) {
                 log.error("Quota cancel failed: requestId={}, akCode={}",
                         processData.getRequestId(), route.getAkCode(), e);
@@ -358,9 +458,20 @@ public class QuotaSettlementService {
 
         if(route.isShadow()) {
             if(actualMicroCents > 0L) {
+                if(isCircuitOpen()) {
+                    log.warn("[QUOTA-SHADOW] directCommit skipped while circuit breaker is OPEN: requestId={}, akCode={}",
+                            processData.getRequestId(), route.getAkCode());
+                    return;
+                }
                 try {
                     ledgerService.directCommit(buildDirectCommitRequest(
                             route, processData, month, actualMicroCents, BILLING_SOURCE_UPSTREAM_USAGE));
+                } catch (QuotaLedgerException | RedisException e) {
+                    if(circuitBreaker != null) {
+                        circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+                    }
+                    log.warn("[QUOTA-SHADOW] directCommit failed and ignored: requestId={}, akCode={}",
+                            processData.getRequestId(), route.getAkCode(), e);
                 } catch (RuntimeException e) {
                     log.warn("[QUOTA-SHADOW] directCommit failed and ignored: requestId={}, akCode={}",
                             processData.getRequestId(), route.getAkCode(), e);
@@ -370,9 +481,31 @@ public class QuotaSettlementService {
         }
 
         if(actualMicroCents > 0L) {
+            if(isCircuitOpen()) {
+                processData.setQuotaFallbackOpen(true);
+                if(usageOverride != null) {
+                    processData.setUsage(usageOverride);
+                }
+                markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+                log.warn("[QUOTA-DEGRADED] directCommit skipped while circuit breaker is OPEN (pending T+1 backfill): requestId={}, akCode={}, costCents={}",
+                        processData.getRequestId(), route.getAkCode(), calc.getCostCents());
+                return;
+            }
             try {
                 ledgerService.directCommit(buildDirectCommitRequest(
                         route, processData, month, actualMicroCents, BILLING_SOURCE_UPSTREAM_USAGE));
+            } catch (QuotaLedgerException | RedisException e) {
+                if(circuitBreaker != null) {
+                    circuitBreaker.recordInfraFailure(QuotaCircuitBreaker.Permit.NORMAL);
+                }
+                processData.setQuotaFallbackOpen(true);
+                if(usageOverride != null) {
+                    processData.setUsage(usageOverride);
+                }
+                markEnforceSettled(processData, calc.getCostCents(), calc.getCostDetails());
+                log.error("[QUOTA-DEGRADED] Quota directCommit failed, marked fallback open for backfill: requestId={}, akCode={}",
+                        processData.getRequestId(), route.getAkCode(), e);
+                return;
             } catch (RuntimeException e) {
                 log.error("Quota directCommit failed: requestId={}, akCode={}",
                         processData.getRequestId(), route.getAkCode(), e);

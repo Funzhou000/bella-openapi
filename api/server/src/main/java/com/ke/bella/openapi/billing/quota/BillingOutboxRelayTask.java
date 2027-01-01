@@ -32,13 +32,16 @@ public class BillingOutboxRelayTask {
     private final TransactionTemplate transactionTemplate;
     private final QuotaBillingProperties properties;
     private final Clock clock;
+    private final QuotaMetricsRecorder metricsRecorder;
 
     @Autowired
     public BillingOutboxRelayTask(BillingOutboxRepo outboxRepo,
             BillingOutboxPublisher publisher,
             PlatformTransactionManager transactionManager,
-            QuotaBillingProperties properties) {
-        this(outboxRepo, publisher, new TransactionTemplate(transactionManager), properties, Clock.systemDefaultZone());
+            QuotaBillingProperties properties,
+            @Autowired(required = false) QuotaMetricsRecorder metricsRecorder) {
+        this(outboxRepo, publisher, new TransactionTemplate(transactionManager), properties,
+                Clock.systemDefaultZone(), metricsRecorder);
     }
 
     public BillingOutboxRelayTask(BillingOutboxRepo outboxRepo,
@@ -46,11 +49,21 @@ public class BillingOutboxRelayTask {
             TransactionTemplate transactionTemplate,
             QuotaBillingProperties properties,
             Clock clock) {
+        this(outboxRepo, publisher, transactionTemplate, properties, clock, null);
+    }
+
+    public BillingOutboxRelayTask(BillingOutboxRepo outboxRepo,
+            BillingOutboxPublisher publisher,
+            TransactionTemplate transactionTemplate,
+            QuotaBillingProperties properties,
+            Clock clock,
+            QuotaMetricsRecorder metricsRecorder) {
         this.outboxRepo = outboxRepo;
         this.publisher = publisher;
         this.transactionTemplate = transactionTemplate;
         this.properties = properties;
         this.clock = clock;
+        this.metricsRecorder = metricsRecorder;
     }
 
     public BillingOutboxRelayResult relayOnce() {
@@ -92,6 +105,9 @@ public class BillingOutboxRelayTask {
                 if(nextRetryCount >= maxRetries) {
                     if(outboxRepo.markDead(event.getId(), claimedLeaseAt, nextRetryCount, errorMsg)) {
                         dead++;
+                        if(metricsRecorder != null) {
+                            metricsRecorder.recordOutboxDead(event.getEventType());
+                        }
                         log.error("Outbox event moved to DEAD after {} attempts: id={}, eventId={}, error={}",
                                 nextRetryCount, event.getId(), event.getEventId(), errorMsg);
                     } else {
